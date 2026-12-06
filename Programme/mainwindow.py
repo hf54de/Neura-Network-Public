@@ -7,14 +7,17 @@
 # -------------------------------------------------------------------------------------------------
 import json
 import math
+from trainingrunnumbers import run_number, number_for_id, next_number
 import os
 import shutil
 import sys
+import time
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QEventLoop,
     QPoint,
     QLocale,
     QSize,
@@ -91,7 +94,7 @@ from projectimagedialog import ProjectImageDialog
 from projectoverviewdialog import ProjectCheckDialog, ProjectOverviewDialog
 from resultanalysisdialog import ResultAnalysisDialog
 from projectsavedialog import ProjectSaveDialog
-from projectloadprogress import ProjectLoadProgress
+from projectloadprogress import LoadingDialog, ProjectLoadProgress, TrainingRunProgress
 from settings import APP_NAME, LEGACY_APP_NAME, Settings
 from chartcolors import set_chart_background
 from settingsdialog import SettingsDialog
@@ -140,6 +143,15 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         self._defer_initial_show = bool(defer_initial_show)
         self._restore_maximized_on_show = False
         self._pending_loaded_project_fit = None
+        self._auto_fit_project_path = None
+        self._loaded_project_fit_size = None
+        self._fitting_loaded_project = False
+        self._project_load_in_progress = False
+        self._loaded_project_fit_timer = QTimer(self)
+        self._loaded_project_fit_timer.setSingleShot(True)
+        self._loaded_project_fit_timer.setInterval(100)
+        self._loaded_project_fit_timer.timeout.connect(
+            lambda: self.fit_loaded_project(self._pending_loaded_project_fit))
 
         self.resize(
             1280,
@@ -229,6 +241,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
 
         self._history_baseline = None
         self._saved_history_snapshot = None
+        self._saved_training_undo_state = None
+        self._training_undo_recheck_pending = False
         self._history_restoring = False
 
         self._history_timer = QTimer(
@@ -254,6 +268,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         self.view = GraphicsView(
             self.scene
         )
+        self.view.viewport_resized.connect(self.schedule_loaded_project_fit)
+        self.view.navigation_started.connect(self.stop_loaded_project_fit)
         self.view.scene_margin = self.ui_settings[
             "editor_scene_margin"
         ]
@@ -608,6 +624,12 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self.show_all_project_objects
         )
 
+        self.action_compact_network = ansicht_menu.addAction(
+            text("action.compact_network")
+        )
+        self.action_compact_network.setCheckable(True)
+        self.action_compact_network.triggered.connect(self.change_compact_network)
+
         # Menü Netzwerk
         netzwerk_menu = menubar.addMenu(
             text("menu.network")
@@ -880,6 +902,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
 
         # Auf Änderungen der Zeichenfläche reagieren
         self.scene.connection_display_requested.connect(self.change_connection_display)
+        self.scene.scene_geometry_changed.connect(self.sync_connection_display_settings)
         self.scene.object_selected.connect(
             self.object_selected
         )
@@ -2106,30 +2129,69 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
     def schedule_loaded_project_fit(self):
         """Passt ein vollständig geladenes Projekt genau einmal sichtbar ein."""
 
-        project_path = self._pending_loaded_project_fit
-        if not project_path or not self.isVisible():
+        project_path = self._pending_loaded_project_fit or self._auto_fit_project_path
+        if (not project_path or not self.isVisible()
+                or project_path != self.current_project_path
+                or self._project_load_in_progress or self._fitting_loaded_project):
             return
 
-        QTimer.singleShot(
-            0,
-            lambda expected_path=project_path: (
-                self.fit_loaded_project(expected_path)
-            )
-        )
+        if (self._pending_loaded_project_fit is None
+                and self._loaded_project_fit_size == self.view.size()):
+            return
+        self._pending_loaded_project_fit = project_path
+        self._loaded_project_fit_timer.start()
+
+    def stop_loaded_project_fit(self):
+        """Überlässt die Ansicht nach bewusstem Zoomen oder Verschieben dem Benutzer."""
+        self._auto_fit_project_path = None
+        self._pending_loaded_project_fit = None
+        self._loaded_project_fit_timer.stop()
+        if not self._project_load_in_progress and not self._fitting_loaded_project:
+            self.restore_loading_viewport()
 
     def fit_loaded_project(self, expected_path):
         """Führt denselben Befehl wie die Schaltfläche „Alles zeigen“ aus."""
 
         if (
-            self._pending_loaded_project_fit != expected_path
+            not expected_path
+            or self._pending_loaded_project_fit != expected_path
             or self.current_project_path != expected_path
             or not self.isVisible()
+            or self._project_load_in_progress
         ):
             return
 
         self._pending_loaded_project_fit = None
-        self.view.fit_all()
-        self.restore_loading_viewport()
+        self._fitting_loaded_project = True
+        try:
+            self.layout().activate()
+            self.show_all_project_objects()
+            # Scrollbars can resize the viewport as a result of fitting itself.
+            # Only a change to the view's outer size should trigger another fit.
+            self._loaded_project_fit_size = QSize(self.view.size())
+            fitted_transform = self.view.transform()
+            center = self.scene.itemsBoundingRect().center()
+            QTimer.singleShot(0, self, lambda: self.center_loaded_project_fit(
+                expected_path, fitted_transform, center))
+        finally:
+            self._fitting_loaded_project = False
+            # fit_all has already fitted and centered the scene. Its first
+            # visible paint must use that transform, not the saved project zoom.
+            self.restore_loading_viewport()
+
+    def center_loaded_project_fit(self, expected_path, fitted_transform, center):
+        """Zentriert nach dem verzögerten Scrollbalkenlayout ohne erneutes Zoomen."""
+        if (self.current_project_path != expected_path
+                or self._auto_fit_project_path != expected_path
+                or self._pending_loaded_project_fit is not None
+                or self._project_load_in_progress
+                or self.view.transform() != fitted_transform):
+            return
+        self.view.centerOn(center)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.schedule_loaded_project_fit()
 
     def restore_loading_viewport(self):
         visible = getattr(self, "_loading_viewport_visibility", None)
@@ -2210,7 +2272,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             (self.action_zoom_in, "zoom_in", text("toolbar.zoom_in"), text("tooltip.zoom_in")),
             (self.action_zoom_out, "zoom_out", text("toolbar.zoom_out"), text("tooltip.zoom_out")),
             (self.action_zoom_reset, "zoom_reset", text("toolbar.zoom_reset"), text("tooltip.zoom_reset")),
-            (self.action_zoom_fit, "fit", text("toolbar.fit"), text("tooltip.zoom_fit"))
+            (self.action_zoom_fit, "fit", text("toolbar.fit"), text("tooltip.zoom_fit")),
+            (self.action_compact_network, "binary_array", text("toolbar.compact_network"), text("tooltip.compact_network"))
         )
         network_entries = (
             (
@@ -2607,6 +2670,31 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         ):
             self.set_project_modified(True)
 
+    def change_compact_network(self, enabled):
+        settings = deepcopy(self.display_settings)
+        settings["compact_network"] = bool(enabled)
+        self.apply_display_settings(settings, mark_as_modified=True)
+        self.view.fit_all()
+
+    def update_compact_network_action(self):
+        """Beschriftet Menü und Werkzeugleiste mit der jeweils anderen Ansicht."""
+        compact = self.display_settings["compact_network"]
+        action = self.action_compact_network
+        previous = action.blockSignals(True)
+        action.setChecked(compact)
+        action.blockSignals(previous)
+        action.setText(self.language.text("action.network_view" if compact else "action.compact_network"))
+        action.setIconText(self.language.text("toolbar.network_view" if compact else "toolbar.compact_network"))
+        action.setToolTip(self.language.text("tooltip.network_view" if compact else "tooltip.compact_network"))
+
+    def sync_connection_display_settings(self):
+        """Speichert auch die automatisch erforderliche Verbindungsansicht."""
+
+        self.display_settings["show_connections"] = self.scene.connections_visible
+        self.display_settings["bundle_connections"] = (
+            self.scene.preferred_bundle_connections and self.scene.connections_visible
+        )
+
     def change_connection_display(self, mode):
         if mode not in {"all", "hidden", "bundled"}:
             return
@@ -2644,6 +2732,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         self.scene.set_connection_display_mode(
             self.display_settings["show_connections"], self.display_settings.get("bundle_connections", False)
         )
+        self.sync_connection_display_settings()
         self.scene.set_weight_visualization_enabled(
             self.display_settings["visualize_weights"]
         )
@@ -2668,6 +2757,9 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         self.scene.set_color_settings(
             self.display_settings["colors"]
         )
+        self.scene.compact_layout.set_enabled(self.display_settings["compact_network"])
+        if hasattr(self, "action_compact_network"):
+            self.update_compact_network_action()
 
         if (
             mark_as_modified
@@ -2764,7 +2856,11 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             Settings.default_ui_settings(),
             self.language,
             initial_page=initial_page,
-            parent=self
+            parent=self,
+            individual_connections_limit=(
+                self.scene.BUNDLED_CONNECTION_THRESHOLD
+                if self.scene.requires_bundled_connections() else None
+            ),
         )
         dialog.preview_changed.connect(
             self.preview_settings
@@ -2806,6 +2902,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
 
         if final_project_settings != previous_project_settings:
             self.set_project_modified(True)
+        if self.training_dialog is not None:
+            self.training_dialog.apply_training_ui_settings(final_ui_settings)
 
         if (
             final_ui_settings.get("project_directory", "")
@@ -4715,10 +4813,10 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                         neuron.target_value
                     ),
                     "x": float(
-                        neuron.x()
+                        neuron.project_position().x()
                     ),
                     "y": float(
-                        neuron.y()
+                        neuron.project_position().y()
                     )
                 }
                 for neuron in selected_neurons
@@ -6186,7 +6284,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             output_neurons,
         ]
         layer_centers_x = [
-            sum(neuron.x() for neuron in layer) / len(layer)
+            sum(neuron.project_position().x() for neuron in layer) / len(layer)
             for layer in existing_layout_layers
             if layer
         ]
@@ -6264,6 +6362,19 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         )
         self._history_timer.stop()
         previous_signal_state = self.scene.blockSignals(True)
+        previous_network_signal_state = network.blockSignals(True)
+        previous_weight_labels = self.scene.weight_labels_visible
+        viewport = self.view.viewport()
+        previous_updates = viewport.updatesEnabled()
+        progress = LoadingDialog(self)
+        progress.setWindowTitle(self.language.text("network.structure.title"))
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        progress.setCancelButton(None)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.setMinimumWidth(430)
         rebuild_error = None
 
         old_hidden = list(network.get_hidden_neurons())
@@ -6273,15 +6384,48 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             else "Sigmoid"
         )
         all_existing = input_neurons + old_hidden + output_neurons
-        center_x = sum(neuron.x() for neuron in all_existing) / len(all_existing)
-        center_y = sum(neuron.y() for neuron in all_existing) / len(all_existing)
+        center_x = sum(neuron.project_position().x() for neuron in all_existing) / len(all_existing)
+        center_y = sum(neuron.project_position().y() for neuron in all_existing) / len(all_existing)
+
+        old_connections = list(network.get_connections())
+        total_steps = (
+            len(old_connections) + len(old_hidden) + sum(new_sizes)
+            + sum(layer_counts) + connection_count + 1
+        )
+        progress.setRange(0, total_steps)
+        done = 0
+        last_update = 0.0
+
+        def advance_progress(phase, *, force=False):
+            nonlocal done, last_update
+            done += 1
+            now = time.monotonic()
+            if not force and now - last_update < 0.08:
+                return
+            last_update = now
+            progress.setLabelText(self.language.text(
+                "network.structure.progress",
+                phase=self.language.text(phase),
+                done=done,
+                total=total_steps,
+            ))
+            progress.setValue(done)
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
         try:
-            for connection in list(network.get_connections()):
+            viewport.setUpdatesEnabled(False)
+            self.scene.set_weight_labels_visible(False)
+            progress.setLabelText(self.language.text("network.structure.progress.remove"))
+            progress.setValue(0)
+            progress.show()
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            for connection in old_connections:
                 self.scene.remove_graphics_item(connection)
+                advance_progress("network.structure.progress.remove")
 
             for neuron in old_hidden:
                 self.scene.remove_graphics_item(neuron)
+                advance_progress("network.structure.progress.remove")
 
             layers = [input_neurons]
 
@@ -6304,6 +6448,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                     neuron.target_value = 0.0
                     neuron.update()
                     layer.append(neuron)
+                    advance_progress("network.structure.progress.neurons")
                 layers.append(layer)
 
             layers.append(output_neurons)
@@ -6320,6 +6465,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                         start_x + layer_index * horizontal_spacing,
                         start_y + neuron_index * vertical_spacing,
                     )
+                    advance_progress("network.structure.progress.layout")
 
             for layer_index in range(len(layers) - 1):
                 for source_neuron in layers[layer_index]:
@@ -6332,17 +6478,24 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                             mark_as_modified=False,
                         )
                         self.scene.next_connection_id += 1
+                        advance_progress("network.structure.progress.connections")
 
             # Frühere Trainingszustände gehören zur alten Topologie.
             self.training_history = []
             self.active_training_run_id = None
             self.analysis_tolerances = {}
             self.reconcile_active_data_mappings()
+            advance_progress("network.structure.progress.finish", force=True)
 
         except Exception as error:
             rebuild_error = error
         finally:
+            self.scene.set_weight_labels_visible(previous_weight_labels)
+            network.blockSignals(previous_network_signal_state)
             self.scene.blockSignals(previous_signal_state)
+            viewport.setUpdatesEnabled(previous_updates)
+            progress.hide()
+            progress.deleteLater()
 
         if rebuild_error is not None:
             self.restore_editor_snapshot(previous_snapshot)
@@ -6353,6 +6506,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             )
             return
 
+        self.update_network_data_action_states()
         self.current_object = None
         self.object_selected(None)
         self.scene.scene_geometry_changed.emit()
@@ -6678,7 +6832,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             training_run_lines.append(
                 text(
                     "project_check.training.active",
-                    run=active_entry.get("run_id", "–"),
+                    run=run_number(active_entry),
                     epochs=int(active_entry.get("completed_epochs", 0)),
                 )
             )
@@ -6933,6 +7087,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 uncertainty_settings=self.display_settings.get("binary_uncertainty"),
                 language_manager=self.language,
                 parent=self,
+                project_file_path=self.current_project_path,
             )
             viewport = self.view.viewport()
             viewport.setUpdatesEnabled(False)
@@ -7851,6 +8006,62 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self.show_neuron_properties(self.current_object)
 
     def open_training_dialog(self):
+        """Zeigt während der Vorbereitung sofort einen Fortschrittsdialog."""
+        if getattr(self, "_opening_training_dialog", False):
+            return
+        if self.training_dialog is not None and self.training_dialog.isVisible():
+            self.training_dialog.showNormal()
+            self.training_dialog.raise_()
+            self.training_dialog.activateWindow()
+            return
+
+        self._opening_training_dialog = True
+        viewport = self.view.viewport()
+        previous_updates = viewport.updatesEnabled()
+        progress = LoadingDialog(self)
+        progress.setWindowTitle(self.language.text("training.open.progress.title"))
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        progress.setCancelButton(None)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.setMinimumWidth(430)
+        progress.setRange(0, 0)
+        last_update = 0.0
+        last_phase = None
+
+        def advance(key, value):
+            nonlocal last_update, last_phase
+            now = time.monotonic()
+            if key == last_phase and now - last_update < 0.08:
+                return
+            last_update = now
+            last_phase = key
+            progress.setRange(0, 0)
+            progress.setLabelText(self.language.text(key))
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+        def advance_records(done, total):
+            progress.setRange(0, max(1, total))
+            progress.setLabelText(self.language.text(
+                "training.open.progress.metrics", done=done, total=total))
+            progress.setValue(done)
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+        try:
+            viewport.setUpdatesEnabled(False)
+            progress.setLabelText(self.language.text("training.open.progress.network"))
+            progress.show()
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            self._prepare_training_dialog(advance, record_progress=advance_records)
+        finally:
+            progress.hide()
+            progress.deleteLater()
+            viewport.setUpdatesEnabled(previous_updates)
+            self._opening_training_dialog = False
+
+    def _prepare_training_dialog(self, preparation_progress, *, record_progress=None):
         """
         Öffnet den Trainingsdialog und trainiert das
         Netzwerk mit der aktuell geladenen Trainingsdatei.
@@ -7898,6 +8109,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             return
 
         try:
+            preparation_progress("training.open.progress.data", 15)
             dialog = TrainingDialog(
                 self.scene.network,
                 self.training_data_manager.document,
@@ -7905,7 +8117,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 project_path=self.current_project_path,
                 parent=self,
                 training_settings=self.training_settings,
-                language_manager=self.language
+                language_manager=self.language,
+                preparation_progress=preparation_progress,
             )
 
         except (
@@ -7921,6 +8134,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             )
             return
 
+        preparation_progress("training.open.progress.history", 80)
         existing_run_ids = [
             int(entry.get("run_id", 0))
             for entry in self.training_history
@@ -7934,7 +8148,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         active_entry = self.active_training_history_entry()
         if active_entry is not None:
             self.active_training_run_id = active_entry.get("run_id")
-            dialog.show_restored_training_run(active_entry)
+            dialog.show_restored_training_run(active_entry, preparation_progress=record_progress)
 
         dialog.training_progress.connect(
             self.training_progress_updated
@@ -7957,10 +8171,12 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         )
 
         self.training_dialog = dialog
+        preparation_progress("training.open.progress.show", 95)
         self.enter_training_observation_mode()
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+        preparation_progress("training.open.progress.show", 100)
 
     def enter_training_observation_mode(self):
         """Erlaubt während des Trainings nur gefahrlose Editoraktionen."""
@@ -8071,6 +8287,9 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
 
         self.protocol_checkpoint()
         self.leave_training_observation_mode()
+        if self._training_undo_recheck_pending:
+            self.reconcile_training_undo_modified_state()
+            self._training_undo_recheck_pending = False
         self.training_dialog = None
         dialog.deleteLater()
 
@@ -8115,6 +8334,10 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 )
 
     def open_training_history(self, *, delete_run_id=None):
+        with TrainingRunProgress(self, self.language) as progress:
+            return self._open_training_history(delete_run_id=delete_run_id, progress=progress)
+
+    def _open_training_history(self, *, delete_run_id=None, progress):
         """Öffnet die projektbezogene Übersicht früherer Trainingsläufe."""
 
         if delete_run_id is not None and (
@@ -8149,16 +8372,22 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             active_run_id=self.active_training_run_id,
             characteristic_provider=self.history_characteristic_source,
             project_path=self.current_project_path,
+            run_numbering_enabled=getattr(self, "training_run_numbering", False),
         )
         if delete_run_id is None:
+            progress.hide()
             dialog.exec()
         else:
             dialog.active_run_id = delete_run_id
+            progress.hide()
             if not dialog.delete_selected_runs(run_id=delete_run_id, confirmation_parent=self.training_dialog or self):
                 dialog.deleteLater()
                 return None
 
+        progress.phase("history.progress.restore")
         updated_history = dialog.get_training_history()
+        numbering_changed = (dialog.run_numbering_enabled != getattr(self, "training_run_numbering", False))
+        numbering_enabled = dialog.run_numbering_enabled
         restore_run_id = dialog.get_restore_run_id()
         dialog.deleteLater()
 
@@ -8179,6 +8408,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                     selected_entry.get("network_state")
                 )
             ):
+                progress.hide()
                 QMessageBox.warning(
                     self,
                     self.language.text("history.restore_error_title"),
@@ -8186,12 +8416,14 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 )
                 return
 
+            self.training_run_numbering = numbering_enabled
             self.protocol_deleted_runs(self.training_history, updated_history)
             self.training_history = updated_history
             self.active_training_run_id = restore_run_id
             self.restore_training_settings_from_history(
                 selected_entry
             )
+            progress.phase("history.progress.results")
             self.protocol_run_loaded(restore_run_id)
             self.commit_explicit_history_step(
                 previous_snapshot
@@ -8199,14 +8431,15 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self.statusBar().showMessage(
                 self.language.text(
                     "history.restore_success",
-                    run=restore_run_id
+                    run=number_for_id(updated_history, restore_run_id)
                 ),
                 7000
             )
             self.update_project_workflow()
             return deepcopy(selected_entry)
 
-        if updated_history != self.training_history:
+        if updated_history != self.training_history or numbering_changed:
+            self.training_run_numbering = numbering_enabled
             self.protocol_deleted_runs(self.training_history, updated_history)
             self.training_history = updated_history
             retained_active = None
@@ -8215,9 +8448,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                     (
                         entry
                         for entry in self.training_history
-                        if entry.get("timestamp") == active_entry_before.get("timestamp")
-                        and entry.get("training_data_path")
-                        == active_entry_before.get("training_data_path")
+                        if entry.get("run_id") == active_entry_before.get("run_id")
                     ),
                     None,
                 )
@@ -8239,6 +8470,10 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 and self.training_dialog is not None
             ):
                 self.training_dialog.clear_training_run_display()
+            elif self.training_dialog is not None:
+                self.training_dialog.refresh_comparison_runs()
+                self.training_dialog.update_training_run_label()
+                self.training_dialog.refresh_weight_trajectory()
 
         return None
 
@@ -8467,6 +8702,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self.training_settings
         )
         restored_settings["initialize_network"] = False
+        restored_settings["new_run_start_mode"] = "current"
         restored_settings["learning_rate"] = float(
             history_entry["learning_rate"]
         )
@@ -8527,6 +8763,109 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 self.current_object
             )
 
+    def capture_training_editor_state(self, settings=None):
+        return {"settings": deepcopy(self.training_settings if settings is None else settings),
+                "neurons": [{"id": n.id, "input_value": float(n.input_value),
+                             "target_value": float(n.target_value)}
+                            for n in self.scene.network.get_neurons()]}
+
+    def restore_training_editor_state(self, state, current):
+        if state is None:
+            return
+        before, after = state["before"], state["after"]
+        settings = deepcopy(current["settings"])
+        for key, value in before["settings"].items():
+            if current["settings"].get(key) == after["settings"].get(key):
+                settings[key] = deepcopy(value)
+        self.training_settings = ProjectIO.normalize_training_settings(settings)
+        original = {n["id"]: n for n in before["neurons"]}
+        trained = {n["id"]: n for n in after["neurons"]}
+        for values in current["neurons"]:
+            neuron = self.scene.network.get_neuron(values["id"])
+            for key in ("input_value", "target_value"):
+                value = (original[neuron.id][key]
+                         if values[key] == trained[neuron.id][key] else values[key])
+                setattr(neuron, key, float(value))
+            neuron.update()
+
+    def capture_training_undo_project_state(self):
+        state = self.capture_editor_snapshot(include_training_data=True, include_test_data=True)
+        for entry in state["training_history"]:
+            # This cached validity stamp can be added by a read-only history check.
+            entry.pop("validity_id", None)
+            if not entry.get("continuation_checkpoints"):
+                entry.pop("continuation_checkpoints", None)
+        state["project_metadata"] = {name: deepcopy(getattr(self, name, None)) for name in (
+            "project_description", "is_example_project", "example_difficulty",
+            "current_project_path", "last_training_run_id")}
+        return state
+
+    def reconcile_training_undo_modified_state(self):
+        """Compare with the saved state without creating a new save baseline."""
+        self._history_timer.stop()
+        self.commit_history_snapshot()
+        self.project_modified = (self._saved_training_undo_state is None or
+            self.capture_training_undo_project_state() != self._saved_training_undo_state)
+        self.update_window_title()
+        self.update_status_summary()
+
+    def can_undo_training_continuation(self, run_id, completed_epochs):
+        if run_id is None or run_id != self.active_training_run_id:
+            return False
+        entry = next((item for item in self.training_history
+                      if item.get("run_id") == run_id), None)
+        checkpoints = entry.get("continuation_checkpoints") if entry else None
+        return bool(isinstance(checkpoints, list) and checkpoints
+                    and isinstance(checkpoints[-1], dict)
+                    and checkpoints[-1].get("run_id") == run_id
+                    and isinstance(checkpoints[-1].get("completed_epochs"), int)
+                    and 0 < checkpoints[-1]["completed_epochs"] < completed_epochs
+                    and entry.get("continuable", True)
+                    and entry.get("completed_epochs") == completed_epochs
+                    and self.training_run_matches_active_data(entry))
+
+    def undo_training_continuation(self, run_id, completed_epochs):
+        """Restore a saved extension boundary without creating or deleting a run."""
+        from trainingcontinuation import previous_training_run
+        if (getattr(self.training_dialog, "is_training", False)
+                or not self.can_undo_training_continuation(run_id, completed_epochs)):
+            return None
+        entry = next(item for item in self.training_history if item.get("run_id") == run_id)
+        current_editor_state = self.capture_training_editor_state(
+            self.training_dialog.get_training_settings() if self.training_dialog is not None else None)
+        try:
+            ProjectIO._validate_training_history_data([entry], self.language.text)
+            restored = previous_training_run(entry)
+            editor_state = restored.pop("rollback_editor_state", None)
+            if not self.training_network_state_is_compatible(restored["network_state"]):
+                raise ValueError(self.language.text("history.restore_incompatible"))
+            previous_state = self.capture_training_network_state()
+            previous_settings = deepcopy(self.training_settings)
+            try:
+                if not self.restore_training_network_state(restored["network_state"]):
+                    raise ValueError(self.language.text("history.restore_incompatible"))
+                self.restore_training_settings_from_history(restored)
+                self.restore_training_editor_state(editor_state, current_editor_state)
+            except (TypeError, ValueError, KeyError):
+                self.restore_training_network_state(previous_state)
+                self.training_settings = previous_settings
+                raise
+        except (TypeError, ValueError, KeyError):
+            QMessageBox.warning(self.training_dialog or self,
+                self.language.text("training.message.title"),
+                self.language.text("training.undo.invalid"))
+            return None
+        entry.clear()
+        entry.update(restored)
+        self._protocol_runs = list(self.training_history)
+        self.protocol_training_result(entry)
+        self._training_undo_recheck_pending = True
+        self.set_project_modified(True)
+        self.update_project_workflow()
+        self.statusBar().showMessage(self.language.text("training.undo.success",
+            epochs=entry["completed_epochs"]), 7000)
+        return deepcopy(entry)
+
     def training_step_completed(
         self,
         result
@@ -8535,10 +8874,6 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         Aktualisiert die Oberfläche nach einem
         erfolgreich ausgeführten Trainingsschritt.
         """
-
-        self.set_project_modified(
-            True
-        )
 
         existing_run_ids = [
             entry.get("run_id", 0)
@@ -8560,6 +8895,10 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             None,
         )
         if continuation and existing_entry is not None:
+            # Never attach a result to a different section of the same run.
+            if (result.get("continuation_base_epochs") != existing_entry["completed_epochs"]
+                    or result.get("completed_epochs", 0) <= existing_entry["completed_epochs"]):
+                return
             run_id = requested_run_id
         else:
             run_id = (
@@ -8569,6 +8908,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 else max(getattr(self, "last_training_run_id", 0), max(existing_run_ids, default=0)) + 1
             )
             continuation = False
+
+        self.set_project_modified(True)
 
         end_error = float(
             result["mean_squared_error"]
@@ -8589,6 +8930,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
 
         updated_values = {
                 "run_id": run_id,
+                "display_number": (run_number(existing_entry) if existing_entry is not None else
+                    next_number(self.training_history, run_id, getattr(self, "training_run_numbering", False))),
                 "timestamp": str(
                     result.get("timestamp")
                     or (
@@ -8638,6 +8981,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 "elapsed_seconds": float(
                     result.get("elapsed_seconds", 0.0)
                 ),
+                "demonstration_wait_seconds": float(result.get("demonstration_wait_seconds", 0.0)),
                 "status_text": str(
                     result.get(
                         "status_text",
@@ -8694,8 +9038,19 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             updated_values["shuffle_seed"] = existing_entry.get(
                 "shuffle_seed", updated_values.get("shuffle_seed")
             )
+            from trainingcontinuation import checkpoints_after_extension
+            updated_values["continuation_checkpoints"] = checkpoints_after_extension(
+                existing_entry, updated_values["completed_epochs"],
+                result.get("continuation_base_epochs"),
+                editor_state=({"before": result["continuation_editor_state"],
+                               "after": self.capture_training_editor_state(
+                                   self.training_dialog.get_training_settings())}
+                              if result.get("continuation_editor_state") is not None
+                              and self.training_dialog is not None else None),
+                network_state=result.get("continuation_network_state"))
             existing_entry.update(updated_values)
         else:
+            updated_values["continuation_checkpoints"] = []
             self.training_history.append(updated_values)
         self._protocol_runs = list(self.training_history)
         self.last_training_run_id = max(getattr(self, "last_training_run_id", 0), run_id)
@@ -8803,10 +9158,10 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                         neuron.target_value
                     ),
                     "x": float(
-                        neuron.x()
+                        neuron.project_position().x()
                     ),
                     "y": float(
-                        neuron.y()
+                        neuron.project_position().y()
                     )
                 }
                 for neuron in neurons
@@ -8870,6 +9225,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 self.training_history
             ),
             "active_training_run_id": self.active_training_run_id,
+            "training_run_numbering": getattr(self, "training_run_numbering", False),
             "plc_export_options": dict(self.plc_export_options),
             "analysis_tolerances": deepcopy(self.analysis_tolerances),
             "display_settings": deepcopy(
@@ -9028,6 +9384,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 )
             )
             self.active_training_run_id = snapshot.get("active_training_run_id")
+            self.training_run_numbering = snapshot.get("training_run_numbering", False)
             self.analysis_tolerances = deepcopy(
                 snapshot.get("analysis_tolerances", {})
             )
@@ -9248,6 +9605,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self._saved_history_snapshot = deepcopy(
                 current_snapshot
             )
+            self._saved_training_undo_state = self.capture_training_undo_project_state()
 
         self.update_undo_redo_actions()
 
@@ -9474,6 +9832,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             self._saved_history_snapshot = deepcopy(
                 current_snapshot
             )
+            self._saved_training_undo_state = self.capture_training_undo_project_state()
 
             self.project_modified = False
 
@@ -9585,6 +9944,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         self._no_active_project = False
         self.training_protocol = None
         self.last_training_run_id = 0
+        self.training_run_numbering = False
         self._protocol_error_shown = False
         self.training_history = []
         self._invalidated_training_runs = {}
@@ -10816,30 +11176,6 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             highest_comment_id + 1
         )
 
-        saved_zoom = float(
-            project_data["view"]["zoom"]
-        )
-
-        saved_center_x = float(
-            project_data["view"]["center_x"]
-        )
-
-        saved_center_y = float(
-            project_data["view"]["center_y"]
-        )
-
-        self.view.set_zoom(
-            saved_zoom
-        )
-
-        QTimer.singleShot(
-            0,
-            lambda: self.view.centerOn(
-                saved_center_x,
-                saved_center_y
-            )
-        )
-
         self.training_settings = dict(
             project_data[
                 "training_settings"
@@ -10968,6 +11304,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
             )
         )
         self.active_training_run_id = project_data.get("active_training_run_id")
+        self.training_run_numbering = project_data.get("training_run_numbering", False)
 
         stored_last_id = project_data.get("last_training_run_id", 0)
         if isinstance(stored_last_id, bool) or not isinstance(stored_last_id, int):
@@ -11012,6 +11349,8 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
         )
 
         self._pending_loaded_project_fit = self.current_project_path
+        self._auto_fit_project_path = self.current_project_path
+        self._loaded_project_fit_size = None
         self.schedule_loaded_project_fit()
         return True
 
@@ -11428,6 +11767,7 @@ class MainWindow(QMainWindow, TrainingProtocolMixin):
                 plc_export_options=self.plc_export_options,
                 training_history=self.training_history,
                 last_training_run_id=getattr(self, "last_training_run_id", 0),
+                training_run_numbering=getattr(self, "training_run_numbering", False),
                 active_training_run_id=self.active_training_run_id,
                 momentum_state=self.scene.network.get_momentum_state(),
                 optimizer_state=self.scene.network.get_optimizer_state(),

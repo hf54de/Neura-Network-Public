@@ -1,6 +1,7 @@
 """Recompute author HTML clip data on detached networks."""
 
 import math
+from trainingrunnumbers import run_number
 import random
 import time
 from functools import partial
@@ -11,15 +12,16 @@ from PySide6.QtWidgets import QApplication, QProgressDialog
 from rusttraining import RustTrainingSession, selected_backend
 from trainingdataio import TrainingDataIO
 from weighttrajectory import connection_label
+from analysisforward import AnalysisForward, evaluate_batches
 
 
 def replay_source(run, provider, text):
     state = run.get("initial_network_state")
     if not state:
-        raise ValueError(text("history.clip.characteristic_start_missing", run=run["run_id"]))
+        raise ValueError(text("history.clip.characteristic_start_missing", run=run_number(run)))
     source = provider(dict(run, network_state=state)) if provider else None
     if not source:
-        raise ValueError(text("history.clip.characteristic_source_missing", run=run["run_id"]))
+        raise ValueError(text("history.clip.characteristic_source_missing", run=run_number(run)))
     return source
 
 
@@ -105,7 +107,7 @@ def replay_segments(parent, text, jobs):
         now = time.monotonic()
         if force or now - last_update >= 0.05:
             progress.setLabelText(text(
-                "history.clip.characteristic_progress", run=run["run_id"],
+                "history.clip.characteristic_progress", run=run_number(run),
                 epoch=epoch, epochs=run["completed_epochs"], total=total,
             ))
             progress.setValue((offset + epoch) * progress.maximum() // max(1, total))
@@ -211,11 +213,12 @@ def sample_weights(first, second, mse, _maximum_error, _canceled):
 
 
 def sample_characteristic(network, input_neuron, output, scaled_xs, text, mse, maximum_error, canceled):
-    values = []
-    for value in scaled_xs:
-        if canceled():
-            return None
-        input_neuron.input_value = value
-        network.forward_pass()
-        values.append(TrainingDataIO.unscale_value(output["neuron"].output_value, output["calibration"], text))
+    if canceled():
+        return None
+    # A fresh snapshot is required after each sampled epoch's parameter update.
+    evaluator = AnalysisForward(network, [input_neuron.id], [output["neuron"].id])
+    rows = evaluate_batches(evaluator, [[value] for value in scaled_xs], canceled=canceled)
+    if rows is None:
+        return None
+    values = [TrainingDataIO.unscale_value(row[0], output["calibration"], text) for row in rows]
     return mse, maximum_error, values

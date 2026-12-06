@@ -30,6 +30,7 @@ from startsplash import splash_image_path
 PROGRAM_NAME = "NeuronNet"
 DEVELOPER_NAME = "Helwig Fülling"
 COPYRIGHT_TEXT = "© 2026 Helwig Fülling"
+PROGRAM_WEBSITE = "https://neuronnet.de"
 VERSION_FILE_NAME = "VERSION.txt"
 
 
@@ -214,8 +215,13 @@ class AboutDialog(QDialog):
         )
 
         self.copyright_label = QLabel(
-            COPYRIGHT_TEXT
+            f'{COPYRIGHT_TEXT} · <a href="{PROGRAM_WEBSITE}">{PROGRAM_WEBSITE}</a>'
         )
+        self.copyright_label.setTextFormat(Qt.TextFormat.RichText)
+        self.copyright_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction
+        )
+        self.copyright_label.setOpenExternalLinks(True)
 
         self.copyright_label.setAlignment(
             Qt.AlignmentFlag.AlignCenter

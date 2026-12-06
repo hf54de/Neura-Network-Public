@@ -1,6 +1,6 @@
 # Build the public Windows EXE
 
-The commands below build the Rust training DLL and the public NeuronNet EXE
+The commands below build the Rust training and analysis DLLs and the public NeuronNet EXE
 for 64-bit Windows. The executable uses the version in `VERSION.txt`.
 
 Use 64-bit Python 3.14 with the Windows Python launcher and the 64-bit Windows
@@ -39,6 +39,13 @@ try {
 }
 ```
 
-The resulting `dist\NeuronNet.exe` contains the Rust DLL. The temporary PATH
+The resulting `dist\NeuronNet.exe` contains both Rust DLLs. `training.dll` handles
+training; `analysis.dll` provides read-only batch evaluation for the influence
+analysis, dataset comparisons, result analysis, offline checks of saved training
+runs, and network characteristic curves (including HTML clip samples) without
+changing the training engine. To rebuild only the analysis
+library, pass `analysis` to `build_training_dll.py`.
+
+The temporary PATH
 used for PyInstaller keeps unrelated third-party DLL directories out of the
 build. See `rust/licenses/` for the notices that accompany the Rust DLL.

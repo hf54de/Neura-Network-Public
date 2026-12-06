@@ -33,7 +33,19 @@ class BundledConnections:
         self.group_count = len(groups)
         def line(a,b):
             self.path.moveTo(a);self.path.lineTo(b)
+        compact = getattr(self.scene, "compact_layout", None)
         for sources,targets in groups.values():
+            if compact is not None and compact.enabled and compact.layer_rects:
+                source_rect = compact.layer_rects.get(next(iter(sources)))
+                target_rect = compact.layer_rects.get(next(iter(targets)))
+                if source_rect is not None and target_rect is not None:
+                    start = QPointF(source_rect.right() + 10, source_rect.center().y())
+                    end = QPointF(target_rect.left() - 10, target_rect.center().y())
+                    middle = (start.x() + end.x()) / 2
+                    line(start, QPointF(middle, start.y()))
+                    line(QPointF(middle, start.y()), QPointF(middle, end.y()))
+                    line(QPointF(middle, end.y()), end)
+                    continue
             starts = [n.get_output_port_position() for n in sources.values()]
             ends = [n.get_input_port_position() for n in targets.values()]
             right = max(p.x() for p in starts)

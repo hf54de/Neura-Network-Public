@@ -1,4 +1,4 @@
-Rust components in NeuronNet training.dll
+Rust components in NeuronNet training.dll and analysis.dll
 ========================================
 
 Rust 1.100.0, x86_64-pc-windows-gnu

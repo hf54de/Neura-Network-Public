@@ -1,3 +1,4 @@
+from boundedtooltips import show_tooltip
 from chartcolors import ChartColors
 # -------------------------------------------------------------------------------------------------
 # Datei: analysisplot.py
@@ -433,7 +434,7 @@ class SollIstPlot(ChartColors, QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         unit = row.get('unit', self.unit)
         suffix = f" {unit}" if unit else ""
-        QToolTip.showText(
+        show_tooltip(
             event.globalPosition().toPoint(),
             self.t(
                 "analysis.plot.tooltip",
@@ -1195,7 +1196,7 @@ class CharacteristicPlot(ChartColors, QWidget):
             self.hovered_record = record
             self.update()
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        QToolTip.showText(
+        show_tooltip(
             event.globalPosition().toPoint(),
             self.t(
                 "analysis.characteristic.tooltip",

@@ -25,16 +25,25 @@ class GraphicsView(QGraphicsView):
     """
 
     zoom_changed = Signal(int)
+    viewport_resized = Signal()
+    navigation_started = Signal()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewport_resized.emit()
 
     def __init__(self, scene=None, parent=None):
 
         super().__init__(scene, parent)
 
         self.zoom_factor = 1.15
-        self.minimum_zoom = 0.10
+        self.minimum_zoom = 0.01
         self.maximum_zoom = 4.00
         self.hand_pan_dragging = False
         self.hand_pan_last_position = None
+
+        self.horizontalScrollBar().sliderPressed.connect(self.navigation_started.emit)
+        self.verticalScrollBar().sliderPressed.connect(self.navigation_started.emit)
 
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -100,6 +109,11 @@ class GraphicsView(QGraphicsView):
         automatisch verkleinert.
         """
 
+        # Loading creates thousands of connections. Their intermediate bounds
+        # must neither repeatedly scan the whole scene nor override the final fit.
+        if getattr(self.window(), "_project_load_in_progress", False):
+            return
+
         if self.scene() is None:
             return
 
@@ -163,6 +177,7 @@ class GraphicsView(QGraphicsView):
         if current_zoom == 0.0:
             return
 
+        self.navigation_started.emit()
         factor = zoom / current_zoom
 
         self.scale(
@@ -199,6 +214,7 @@ class GraphicsView(QGraphicsView):
         Setzt die Ansicht auf 100 Prozent zurück.
         """
 
+        self.navigation_started.emit()
         self.resetTransform()
 
         self.zoom_changed.emit(
@@ -214,6 +230,10 @@ class GraphicsView(QGraphicsView):
 
         if self.scene() is None:
             return
+
+        layout = getattr(self.scene(), "compact_layout", None)
+        if layout is not None:
+            layout.rebuild()
 
         # Alte Scrollpositionen des Handmodus dürfen die neue
         # Einpassung nicht beeinflussen.
@@ -384,6 +404,7 @@ class GraphicsView(QGraphicsView):
             & Qt.KeyboardModifier.AltModifier
         ):
             self.ensure_hand_pan_range()
+            self.navigation_started.emit()
             self.hand_pan_dragging = True
             self.hand_pan_last_position = event.position()
             self.viewport().setCursor(

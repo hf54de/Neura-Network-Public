@@ -15,6 +15,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from atomicjson import write_json_atomic
+from trainingcontinuation import validate_checkpoints
 from commentitem import CommentItem
 from connection import Connection
 from neuron import Neuron
@@ -51,6 +52,7 @@ class ProjectIO:
         plc_export_options=None,
         last_training_run_id=0,
         optimizer_state=None,
+        training_run_numbering=False,
     ):
         """
         Speichert alle Neuronen, Verbindungen und
@@ -192,6 +194,7 @@ class ProjectIO:
             ),
             "training_settings": normalized_training_settings,
             "training_history": normalized_training_history,
+            "training_run_numbering": bool(training_run_numbering),
             "last_training_run_id": max(int(last_training_run_id),
                 max((entry["run_id"] for entry in normalized_training_history), default=0)),
             "active_training_run_id": active_training_run_id,
@@ -225,8 +228,8 @@ class ProjectIO:
                     "activation": neuron.activation_function,
                     "input_value": neuron.input_value,
                     "target_value": neuron.target_value,
-                    "x": neuron.x(),
-                    "y": neuron.y()
+                    "x": neuron.project_position().x(),
+                    "y": neuron.project_position().y()
                 }
             )
 
@@ -263,6 +266,7 @@ class ProjectIO:
 
         return {
             "initialize_network": False,
+            "new_run_start_mode": "current",
             "weight_initialization": "auto",
             "bias_initialization": "zero",
             "learning_rate": 0.01,
@@ -307,6 +311,7 @@ class ProjectIO:
         return {
             "show_connections": True,
             "bundle_connections": False,
+            "compact_network": False,
             "show_weights": True,
             "binary_uncertainty": {"lower": 0.3, "upper": 0.7},
             "visualize_weights": True,
@@ -430,6 +435,12 @@ class ProjectIO:
         for key in normalized:
             if key in training_settings:
                 normalized[key] = training_settings[key]
+
+        if "new_run_start_mode" not in training_settings:
+            normalized["new_run_start_mode"] = (
+                "fresh" if normalized["initialize_network"] else "current")
+        if normalized["new_run_start_mode"] in {"fresh", "repeat", "current"}:
+            normalized["initialize_network"] = normalized["new_run_start_mode"] == "fresh"
 
         return normalized
 
@@ -658,6 +669,15 @@ class ProjectIO:
 
         project_data["plc_export_options"] = cls.normalize_plc_export_options(project_data.get("plc_export_options"))
 
+        display = project_data.get("display_settings")
+        if (
+            isinstance(display, dict)
+            and "compact_network" not in display
+            and len(project_data.get("neurons", [])) >= 100
+        ):
+            display = dict(display)
+            display["compact_network"] = True
+            project_data["display_settings"] = display
         project_data["display_settings"] = (
             cls.normalize_display_settings(
                 project_data.get(
@@ -671,6 +691,9 @@ class ProjectIO:
             []
         )
         project_data.setdefault("active_training_run_id", None)
+        project_data.setdefault("training_run_numbering", False)
+        if type(project_data["training_run_numbering"]) is not bool:
+            raise ValueError("Invalid training run numbering setting")
         project_data.setdefault("momentum_state", None)
         project_data.setdefault("optimizer_state", None)
         active_training_run_id = project_data.get("active_training_run_id")
@@ -1466,7 +1489,9 @@ class ProjectIO:
 
         required_fields = {
             "show_connections",
-            "bundle_connections",            "show_weights",
+            "bundle_connections",
+            "compact_network",
+            "show_weights",
             "visualize_weights",
             "show_neuron_values",
             "show_activation_charts",
@@ -1556,6 +1581,8 @@ class ProjectIO:
             raise ValueError(ProjectIO._history_error_text("trajectory.invalid", None))
         if training_settings.get("solver", "sgd") not in ("sgd", "adam"):
             raise ValueError(ProjectIO._history_error_text("adam.error.solver", None))
+        if training_settings.get("new_run_start_mode", "current") not in {"fresh", "repeat", "current"}:
+            raise ValueError("Invalid start option for a new training run.")
 
         required_fields = {
             "initialize_network",
@@ -1751,6 +1778,7 @@ class ProjectIO:
             )
 
         used_run_ids = set()
+        used_display_numbers = set()
         required_fields = {
             "run_id",
             "timestamp",
@@ -1831,6 +1859,15 @@ class ProjectIO:
                 )
 
             used_run_ids.add(run_id)
+            display_number = entry.get("display_number", run_id)
+            if (type(display_number) is not int or display_number < 1
+                    or display_number in used_display_numbers):
+                raise ValueError("Invalid or duplicate training run display number")
+            used_display_numbers.add(display_number)
+            wait = entry.get("demonstration_wait_seconds", 0.0)
+            if (isinstance(wait, bool) or not isinstance(wait, (int, float))
+                    or not math.isfinite(wait) or wait < 0):
+                raise ValueError("Invalid demonstration waiting time")
 
             for text_key in (
                 "timestamp",
@@ -1999,6 +2036,12 @@ class ProjectIO:
                 validate_trajectory(entry.get("weight_trajectory"), entry["completed_epochs"], entry.get("initial_network_state"))
             except (ValueError, TypeError, KeyError, OverflowError) as error:
                 raise ValueError(ProjectIO._history_error_text("trajectory.invalid", translator)) from error
+
+            try:
+                validate_checkpoints(entry, lambda checkpoint:
+                    ProjectIO._validate_training_history_data([checkpoint], translator))
+            except (ValueError, TypeError, KeyError, OverflowError) as error:
+                raise ValueError(ProjectIO._history_error_text("training.undo.invalid", translator)) from error
 
     @staticmethod
     def _validate_training_network_state(network_state, translator=None):

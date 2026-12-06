@@ -3,8 +3,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox
 from analysisplot import CharacteristicPlot
 from resultanalysisdialog import ResultAnalysisDialog
-from trainingdataio import TrainingDataIO
 from neurontype import NeuronType
+from analysisforward import characteristic_points
 
 
 class HistoryCharacteristic(QWidget):
@@ -82,14 +82,9 @@ class HistoryCharacteristic(QWidget):
         out = next(m for m in self.source["outputs"] if m["neuron"].id == self.output.currentData())
         try:
             minimum,maximum = ResultAnalysisDialog.characteristic_input_range(self.source,inp)
-            points = []
-            for index in range(101):
-                x = minimum+(maximum-minimum)*index/100
-                self.network.reset_runtime_values()
-                inp["neuron"].input_value = TrainingDataIO.scale_value(x,inp["calibration"])
-                self.network.forward_pass()
-                y = TrainingDataIO.unscale_value(out["neuron"].output_value,out["calibration"])
-                points.append((x,y))
+            xs = [minimum+(maximum-minimum)*index/100 for index in range(101)]
+            points = characteristic_points(self.network, inputs, out, inp["neuron"].id,
+                                           xs, {}, self.language.text)
             targets = [(float(r[inp["column_index"]]),float(r[out["column_index"]]))
                        for r in self.source["records"]]
             self.plot.reset_view()

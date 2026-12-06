@@ -535,7 +535,15 @@ class Connection(QGraphicsPathItem):
         Verbindungslinie dabei nicht.
         """
 
-        if scene is None:
+        if (
+            scene is None
+            or (
+                getattr(scene, "bundle_connections", False)
+                and getattr(scene, "focused_neuron_id", None) is None
+            )
+            or not getattr(scene, "connections_visible", True)
+            or not getattr(scene, "weight_labels_visible", True)
+        ):
             return
 
         all_connections = [
@@ -550,7 +558,7 @@ class Connection(QGraphicsPathItem):
         connections = [
             connection
             for connection in all_connections
-            if connection.weight_label_visible
+            if connection.weight_label_visible and connection.isVisible()
         ]
 
         # Ausgeblendete Beschriftungen nehmen an der
@@ -740,7 +748,15 @@ class Connection(QGraphicsPathItem):
         Gewichtsanzeigen der angegebenen Szene.
         """
 
-        if scene is None:
+        if (
+            scene is None
+            or (
+                getattr(scene, "bundle_connections", False)
+                and getattr(scene, "focused_neuron_id", None) is None
+            )
+            or not getattr(scene, "connections_visible", True)
+            or not getattr(scene, "weight_labels_visible", True)
+        ):
             return
 
         scene_key = id(

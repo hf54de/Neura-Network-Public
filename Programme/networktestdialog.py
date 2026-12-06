@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurontype import NeuronType
+from analysisforward import iter_dataset_outputs
 from numberformat import format_number
 from trainingdataio import TrainingDataIO
 from language import LanguageManager
@@ -518,6 +519,14 @@ class NetworkTestDialog(QDialog):
         return item
 
     def calculate_results(self):
+        previous_updates = self.table.updatesEnabled()
+        self.table.setUpdatesEnabled(False)
+        try:
+            self._calculate_results()
+        finally:
+            self.table.setUpdatesEnabled(previous_updates)
+
+    def _calculate_results(self):
         """
         Berechnet alle Datensätze ausschließlich mit
         einem Forward Pass und füllt die Ergebnistabelle.
@@ -537,17 +546,8 @@ class NetworkTestDialog(QDialog):
         classification_record_error_count = 0
         self.row_classification_errors = []
 
-        for row_index, record in enumerate(
-            self.records
-        ):
-            self.network.reset_runtime_values()
-
-            target_values = self.apply_record(
-                record
-            )
-
-            self.network.forward_pass()
-            self.update_external_output_values(record)
+        for row_index, record, output_values in iter_dataset_outputs(
+                self.network, self.records, self.input_columns, self.output_columns, self.t):
 
             number_item = QTableWidgetItem(
                 str(
@@ -579,13 +579,13 @@ class NetworkTestDialog(QDialog):
                 )
                 column_index += 1
 
-            for mapping in self.output_columns:
+            for mapping, output_value in zip(self.output_columns, output_values):
                 neuron = mapping["neuron"]
                 target_value = record[
                     mapping["column_index"]
                 ]
                 actual_value = TrainingDataIO.unscale_value(
-                    neuron.output_value,
+                    output_value,
                     mapping["calibration"],
                     translator=self.t
                 )
@@ -676,6 +676,14 @@ class NetworkTestDialog(QDialog):
                     classification_record_correct_count += 1
                 else:
                     classification_record_error_count += 1
+
+        if self.records:
+            # Keep the original dialog's final runtime and external display state,
+            # while all table rows above are evaluated without touching the editor.
+            self.network.reset_runtime_values()
+            self.apply_record(self.records[-1])
+            self.network.forward_pass()
+            self.update_external_output_values(self.records[-1])
 
         if output_value_count > 0:
             mean_squared_error = (

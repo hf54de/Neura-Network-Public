@@ -45,9 +45,13 @@ def network_snapshot(network):
 def render_forward_html(language, model):
     text = language.text
     data = json.dumps(model, ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")
+    project_name = str(model.get("projectName") or "")
+    page_title = text("forward.window.title") + (": " + project_name if project_name else "")
+    heading = ('<h1 class="project-heading" id="project-name">' + escape(page_title) + '</h1>')
     return PAGE.substitute(
         language=escape(language.current_language),
-        title=escape(text("forward.window.title")),
+        title=escape(page_title),
+        project_heading=heading,
         inputs=escape(text("forward.inputs.group")),
         outputs=escape(text("forward.outputs.group")),
         data=data,
@@ -65,6 +69,10 @@ PAGE = Template(r'''<!doctype html>
 body { margin: 0; color: #171717; background: transparent; font: 12px "Segoe UI", sans-serif; }
 .viewport { max-height: 100vh; overflow: auto; }
 main { min-width: 722px; }
+.project-heading {
+    margin: 0 4px 12px; min-width: 0;
+    font: 600 14px/1.35 "Segoe UI", sans-serif; overflow-wrap: anywhere;
+}
 .content { padding: 10px 12px 12px; }
 fieldset { min-width: 0; margin: 0 4px 12px; padding: 9px 9px 11px; border: 1px solid #777; border-radius: 5px; }
 legend { padding: 0 2px; }
@@ -128,11 +136,13 @@ input[type=range]:disabled { opacity: .55; }
 .binary { display: block; border: 1px solid; border-radius: 4px; text-align: center; font: inherit; font-weight: 600; }
 button.binary { width: calc(100% - 8px); min-height: 20px; cursor: pointer; }
 span.binary { min-height: 18px; }
-.array-view-toggle {
+.array-view-toggle, .array-clear {
     margin: 0 4px 8px; padding: 3px 9px;
     border: 1px solid #8c969f; border-radius: 5px;
     background: #f9f9f9; color: inherit; font: inherit; cursor: pointer;
 }
+.array-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.array-clear { margin: 0; }
 .array-scroll { overflow-x: auto; }
 .array-grid {
     display: grid; grid-auto-rows: 58px; gap: 6px;
@@ -175,6 +185,7 @@ input[type=range].characteristic-slider::-moz-range-thumb {
 <body>
 <div class="viewport">
 <main class="content">
+$project_heading
 <fieldset id="input-list"><legend>$inputs</legend><div class="grid" id="inputs"></div></fieldset>
 <fieldset><legend>$outputs</legend><div class="grid" id="outputs"></div></fieldset>
 <p id="status" role="status"></p>
@@ -453,7 +464,11 @@ function createArrayView(definition) {
     grid.style.setProperty("--array-on", definition.onColor);
     grid.style.setProperty("--array-off", definition.offColor);
     scroll.append(grid);
-    array.append(element("legend", "", definition.title), scroll);
+    const actions = element("div", "array-actions");
+    const clear = element("button", "array-clear", definition.clear);
+    clear.type = "button";
+    actions.append(clear);
+    array.append(element("legend", "", definition.title), scroll, actions);
     list.before(toggle);
     list.after(array);
 
@@ -496,6 +511,14 @@ function createArrayView(definition) {
     function resetStroke() {
         lastCell = null;
     }
+    clear.addEventListener("click", () => {
+        resetStroke();
+        for (const [button, row] of rowsByButton) {
+            row.setChecked(false);
+            updateButton(button, row);
+        }
+        calculate();
+    });
     grid.addEventListener("pointerdown", event => {
         if (event.isPrimary && event.button === 0) {
             resetStroke();
@@ -514,8 +537,7 @@ function createArrayView(definition) {
     document.addEventListener("pointercancel", resetStroke);
     window.addEventListener("blur", resetStroke);
 
-    toggle.addEventListener("click", () => {
-        const showArray = array.hidden;
+    function setArrayVisible(showArray) {
         list.hidden = showArray;
         array.hidden = !showArray;
         toggle.textContent = showArray ? definition.showList : definition.showArray;
@@ -524,7 +546,9 @@ function createArrayView(definition) {
         if (showArray) {
             for (const [button, row] of rowsByButton) updateButton(button, row);
         }
-    });
+    }
+    toggle.addEventListener("click", () => setArrayVisible(array.hidden));
+    setArrayVisible(Boolean(definition.showInitially));
 }
 
 function createCharacteristic(definition, input) {

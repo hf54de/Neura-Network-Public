@@ -5,6 +5,7 @@
 # Copyright © 2026 Helwig Fülling
 # Licensed under the GNU General Public License v3.0
 # -------------------------------------------------------------------------------------------------
+from boundedtooltips import show_tooltip
 import json
 import math
 from applicationcurve import CurvePlot, CurveController
@@ -89,6 +90,7 @@ from numberformat import format_number
 from trainingdataio import TrainingDataIO
 from atomicjson import write_json_atomic
 from activationfunctions import ActivationFunctions
+from buildfeatures import author_html_export
 
 
 class ToolbarIcons(SharedToolbarIcons):
@@ -2470,7 +2472,7 @@ class SimplifiedNetworkCard(ExperimentCard):
                     tooltip_position = self.mapToGlobal(
                         QPoint(round(tooltip_x), round(tooltip_y))
                     )
-                QToolTip.showText(
+                show_tooltip(
                     tooltip_position, neuron_tooltip, self
                 )
                 self.visible_tooltip_neuron_id = hovered_neuron_id
@@ -2968,7 +2970,7 @@ class BinaryArrayCard(ExperimentCard):
 
     def __init__(
         self, rows, columns, ordered_controls, changed_callback,
-        color_settings=None, parent=None
+        color_settings=None, parent=None, *, clear_text="Löschen"
     ):
         super().__init__(parent)
         colors = dict(color_settings or {})
@@ -2996,7 +2998,13 @@ class BinaryArrayCard(ExperimentCard):
         self.title_label.setStyleSheet(
             "font-weight:600; border:none; background:transparent;"
         )
-        outer.addWidget(self.title_label)
+        header = QHBoxLayout()
+        header.addWidget(self.title_label, 1)
+        self.clear_button = QPushButton(clear_text, self)
+        self.clear_button.setAutoDefault(False)
+        self.clear_button.clicked.connect(self.clear_values)
+        header.addWidget(self.clear_button)
+        outer.addLayout(header)
         layout = QGridLayout()
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -3059,9 +3067,17 @@ class BinaryArrayCard(ExperimentCard):
             button.setChecked(bool(controls["editor"].isChecked()))
             button.blockSignals(False)
 
+    def clear_values(self):
+        """Leert die Matrix über ihre vorhandenen Eingabeschalter."""
+
+        for controls in self.ordered_controls:
+            controls["editor"].setChecked(False)
+        self.sync_from_inputs()
+
     def set_input_enabled(self, enabled):
         """Erlaubt das Schalten des Rasters ausschließlich im Anwendungsmodus."""
 
+        self.clear_button.setEnabled(bool(enabled))
         for button in self.buttons:
             button.setEnabled(bool(enabled))
 
@@ -5596,6 +5612,7 @@ class GraphicalExperimentDialog(QDialog):
         language_manager=None,
         parent=None,
         uncertainty_settings=None,
+        project_file_path=None,
     ):
         super().__init__(parent)
         self.network = network
@@ -5603,6 +5620,9 @@ class GraphicalExperimentDialog(QDialog):
         self.output_columns = list(output_columns or [])
         self.records = list(records or [])
         self.file_path = file_path
+        self.project_file_path = Path(project_file_path) if project_file_path else (
+            Path(file_path) if file_path and Path(file_path).suffix.lower() == ".nnproj" else None
+        )
         self.input_array = input_array if isinstance(input_array, dict) else None
         self.color_settings = dict(color_settings or {})
         self.initial_input_values = dict(initial_input_values or {})
@@ -6102,6 +6122,12 @@ class GraphicalExperimentDialog(QDialog):
         self.save_button = QPushButton(self.tr("Speichern", "Save"), self)
         self.save_button.clicked.connect(self.save_layout)
         bottom.addWidget(self.save_button)
+        self.save_html_button = None
+        if author_html_export is not None:
+            self.save_html_button = QPushButton(self.tr("Als HTML exportieren…", "Export as HTML…"), self)
+            self.save_html_button.setAutoDefault(False)
+            self.save_html_button.clicked.connect(self.save_as_html)
+            bottom.addWidget(self.save_html_button)
         close_button = QPushButton(self.tr("Schließen", "Close"), self)
         close_button.clicked.connect(self.accept)
         bottom.addWidget(close_button)
@@ -6304,7 +6330,7 @@ class GraphicalExperimentDialog(QDialog):
             return
         card = BinaryArrayCard(
             rows, columns, ordered_controls, self.input_state_changed,
-            self.color_settings
+            self.color_settings, clear_text=self.tr("Löschen", "Clear")
         )
         card.set_title(self.tr("Eingabemuster", "Input pattern"))
         proxy = MovableCardProxy("input_array")
@@ -9733,6 +9759,12 @@ class GraphicalExperimentDialog(QDialog):
             self.tr("Die Gestaltung wurde gespeichert.", "The design was saved.")
         )
         return True
+
+    def save_as_html(self):
+        if author_html_export is None:
+            return
+        from authorapplicationexport import save_current_view
+        save_current_view(self)
 
     def load_layout(self):
         if self.layout_file is None or not self.layout_file.exists():

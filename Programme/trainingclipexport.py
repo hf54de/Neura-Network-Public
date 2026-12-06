@@ -2,6 +2,7 @@
 
 import json
 import math
+from trainingrunnumbers import run_number
 from html import escape
 from pathlib import Path
 from string import Template
@@ -40,7 +41,7 @@ def weight_segments(runs, text):
     for run in runs:
         trace = run.get("weight_trajectory")
         if not trace or not trace["points"]:
-            return None, (), text("history.clip.weight_missing", run=run["run_id"])
+            return None, (), text("history.clip.weight_missing", run=run_number(run))
 
         connections = trace["connections"]
         pair = tuple((c["id"], c["source"], c["target"]) for c in connections)
@@ -52,10 +53,10 @@ def weight_segments(runs, text):
         elif pair[::-1] == axes:
             points = [(epoch, y, x, mse) for epoch, x, y, mse in trace["points"]]
         else:
-            return None, (), text("history.clip.weight_pair", run=run["run_id"])
+            return None, (), text("history.clip.weight_pair", run=run_number(run))
         if segments and not all(math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-12)
                                 for a, b in zip(segments[-1][-1][1:3], points[0][1:3])):
-            return None, (), text("history.clip.weight_transition", run=run["run_id"])
+            return None, (), text("history.clip.weight_transition", run=run_number(run))
         segments.append(points)
     return segments, labels, ""
 
@@ -71,7 +72,7 @@ def clip_data(runs, segments, mode, labels, text, duration, hold, scale_mode="li
         label_key = "history.clip.continuation" if continuation else "history.clip.training_run"
         solver = run.get("solver") or "sgd"
         sections.append({
-            "label": text(label_key, run=run["run_id"]),
+            "label": text(label_key, run=run_number(run)),
             "parameters": {
                 "solver": text("adam.solver." + solver),
                 "learning_rate": run.get("learning_rate"),
@@ -231,10 +232,10 @@ def export_clip(parent, language, history, selected_ids, project_path, choose_pa
     directory = project.resolve().parent if project else ""
     if project and (directory / "exporte").is_dir():
         directory = directory / "exporte"
-    run_ids = str(runs[0]["run_id"])
+    run_numbers = str(run_number(runs[0]))
     if len(runs) > 1:
-        run_ids += "-" + str(runs[-1]["run_id"])
-    filename = f"{name}_{filename_metric}_{run_ids}.htm"
+        run_numbers += "-" + str(run_number(runs[-1]))
+    filename = f"{name}_{filename_metric}_{run_numbers}.htm"
     try:
         path = choose_path(parent, title, directory, text("forward.html.filter"), filename)
         if path:

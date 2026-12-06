@@ -6,14 +6,16 @@
 # Licensed under the GNU General Public License v3.0
 # -------------------------------------------------------------------------------------------------
 import math
+from trainingrunnumbers import run_number, number_for_id, next_number
 import random
 from rusttraining import RustTrainingSession, selected_backend
 import time
+from collections import deque
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QEventLoop, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,17 +37,22 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget
 )
 
 from neurontype import NeuronType
+from analysisforward import iter_dataset_outputs, characteristic_points
+from projectloadprogress import TrainingRunProgress
 from language import LanguageManager
+from settings import Settings
 from network import estimate_training_operations
 from networktestdialog import NetworkTestDialog
 from numberformat import format_number
 from resultanalysisdialog import ResultAnalysisDialog
 from trainingdebugdialog import TrainingDebugDialog
+from trainingplateau import PlateauMonitor
 from trainingerrorchart import TrainingErrorChart
 from trainingchartwindow import TrainingChartWindow
 from analysisplot import CharacteristicPlot
@@ -131,11 +138,16 @@ class TrainingDialog(QDialog):
         project_path=None,
         parent=None,
         training_settings=None,
-        language_manager=None
+        language_manager=None,
+        preparation_progress=None,
+        ui_settings=None,
     ):
         super().__init__(parent)
 
         self.language = language_manager or LanguageManager()
+        self.training_ui_settings = Settings.normalize_ui_settings(
+            ui_settings if ui_settings is not None else getattr(parent, "ui_settings", {}))
+        self._preparation_progress = preparation_progress
         text = self.language.text
         self.network = network
         self.training_document = training_document
@@ -167,17 +179,25 @@ class TrainingDialog(QDialog):
         # Zeitmessung des aktuellen Trainingslaufes.
         self.training_start_time = None
         self.training_elapsed_base = 0.0
+        self.training_demo_wait_seconds = 0.0
+        self.training_wait_base = 0.0
+        self._demo_wait_started_at = None
+        self.current_run_demo_wait_seconds = 0.0
         self._last_elapsed_display_update = 0.0
+        self._demo_epoch_times = deque(maxlen=20)
+        self._last_demo_epoch_time_update = None
         self.processed_training_records = 0
         self.error_chart_start_value = None
         self.error_chart_current_value = None
         self.history_curve_points = []
         self.maximum_error_curve_points = []
-        self.plateau_history = []
+        self.plateau_monitor = PlateauMonitor()
         self.plateau_warning_detected = False
         self.plateau_warning_dismissed = False
+        self.plateau_warning_pending = False
         self.next_training_run_id = 1
         self.current_run_id = None
+        self.current_run_display_number = None
         self.current_run_timestamp = ""
         self.current_run_completed_epochs = 0
         self.current_run_requested_epochs = 0
@@ -199,6 +219,8 @@ class TrainingDialog(QDialog):
         self.records = []
 
         self.prepare_training_document()
+        if preparation_progress:
+            preparation_progress("training.open.progress.interface", 45)
 
         self.setWindowTitle(
             text("training.window.title")
@@ -259,47 +281,16 @@ class TrainingDialog(QDialog):
                 False
             )
 
+        if preparation_progress:
+            preparation_progress("training.open.progress.interface", 55)
         imbalance_warnings = self.create_binary_imbalance_warning_lines()
         self.imbalance_warning_present = bool(imbalance_warnings)
-        self.imbalance_warning_label = QWidget()
-        self.imbalance_warning_label.setStyleSheet(
-            "QWidget { background-color: #fff2be; color: #7a4700; "
-            "border: 1px solid #d6a53a; border-radius: 4px; }"
-            "QPushButton { background: transparent; border: none; "
-            "text-align: left; padding: 7px; font-weight: bold; }"
-            "QLabel { background: transparent; border: none; "
-            "padding: 0 8px 8px 8px; }"
-        )
-        if imbalance_warnings:
-            imbalance_layout = QVBoxLayout(self.imbalance_warning_label)
-            imbalance_layout.setContentsMargins(0, 0, 0, 0)
-            imbalance_layout.setSpacing(0)
-            self.imbalance_warning_toggle = QPushButton()
-            self.imbalance_warning_toggle.setCheckable(True)
-            self.imbalance_warning_toggle.setToolTip(
-                text("training.imbalance_warning.toggle")
-            )
-            self.imbalance_warning_details = QLabel(
-                "\n".join(f"• {line}" for line in imbalance_warnings)
-                + "\n"
-                + text("training.imbalance_warning.advice")
-            )
-            self.imbalance_warning_details.setWordWrap(True)
-            imbalance_layout.addWidget(self.imbalance_warning_toggle)
-            imbalance_layout.addWidget(self.imbalance_warning_details)
-            self.imbalance_warning_count = len(imbalance_warnings)
-            self.imbalance_warning_toggle.toggled.connect(
-                self.update_imbalance_warning_expansion
-            )
-            self.imbalance_warning_toggle.setChecked(
-                len(imbalance_warnings) == 1
-            )
-            self.update_imbalance_warning_expansion(
-                self.imbalance_warning_toggle.isChecked()
-            )
-            self.main_layout.addWidget(self.imbalance_warning_label)
-        else:
-            self.imbalance_warning_label.setVisible(False)
+        self.imbalance_warning_lines = imbalance_warnings
+        self.imbalance_warning_seen = False
+        self.imbalance_warning_dismissed = False
+        # Kept hidden for the existing full/compact/minimal view switches.
+        self.imbalance_warning_label = QWidget(self)
+        self.imbalance_warning_label.hide()
 
         self.fixed_font = QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont
@@ -321,8 +312,8 @@ class TrainingDialog(QDialog):
         self.data_layout = QFormLayout(
             self.data_group
         )
-        self.data_layout.setContentsMargins(9, 8, 9, 8)
-        self.data_layout.setVerticalSpacing(5)
+        self.data_layout.setContentsMargins(9, 5, 9, 5)
+        self.data_layout.setVerticalSpacing(2)
 
         self.data_file = QLineEdit()
         self.data_file.setReadOnly(
@@ -435,9 +426,9 @@ class TrainingDialog(QDialog):
             self.parameter_group
         )
 
-        self.parameter_layout.setContentsMargins(9, 8, 9, 8)
+        self.parameter_layout.setContentsMargins(9, 4, 9, 4)
         self.parameter_layout.setHorizontalSpacing(12)
-        self.parameter_layout.setVerticalSpacing(5)
+        self.parameter_layout.setVerticalSpacing(2)
 
         self.initialization_info_button = self.create_group_info_button(
             self.parameter_group,
@@ -555,17 +546,24 @@ class TrainingDialog(QDialog):
             text("training.parameters.show_chart_tooltip")
         )
 
-        self.initialize_network = QCheckBox(
-            text("training.parameters.initialize")
-        )
-        self.initialize_network.setChecked(
-            self.training_settings[
-                "initialize_network"
-            ]
-        )
-        self.initialize_network.setToolTip(
-            text("training.parameters.initialize_tooltip")
-        )
+        self.start_options_widget = QWidget()
+        start_options_layout = QVBoxLayout(self.start_options_widget)
+        start_options_layout.setContentsMargins(0, 0, 30, 0)
+        start_options_layout.setSpacing(0)
+        self.initialize_network = QRadioButton(text("training.start_option.fresh"))
+        self.same_initialization_option = QRadioButton(text("training.start_option.repeat"))
+        self.current_learning_state_option = QRadioButton(text("training.start_option.current"))
+        self.new_run_start_buttons = QButtonGroup(self)
+        self.new_run_start_buttons.setExclusive(True)
+        self.new_run_start_options = {
+            "fresh": self.initialize_network,
+            "repeat": self.same_initialization_option,
+            "current": self.current_learning_state_option,
+        }
+        for radio in self.new_run_start_options.values():
+            radio.setFont(self.font())
+            self.new_run_start_buttons.addButton(radio)
+            start_options_layout.addWidget(radio)
 
         self.initialization_group = QWidget()
 
@@ -575,7 +573,7 @@ class TrainingDialog(QDialog):
 
         self.initialization_layout.setContentsMargins(0, 0, 0, 0)
         self.initialization_layout.setHorizontalSpacing(12)
-        self.initialization_layout.setVerticalSpacing(5)
+        self.initialization_layout.setVerticalSpacing(2)
 
         self.weights_label = QLabel(
             text("training.initialization.weights")
@@ -689,34 +687,11 @@ class TrainingDialog(QDialog):
             self.bias_initialization_combo
         )
 
-        self.initialization_group.setEnabled(
-            self.initialize_network.isChecked()
-        )
-
-        self.initialization_group.setVisible(
-            self.initialize_network.isChecked()
-        )
-
-        self.initialize_network.toggled.connect(
-            self.initialization_group.setEnabled
-        )
-
-        self.initialize_network.toggled.connect(
-            self.initialization_group.setVisible
-        )
-        self.initialize_network.toggled.connect(
-            self.schedule_training_layout_resize
-        )
-
-        self.parameter_layout.addRow(
-            "",
-            self.initialize_network
-        )
-
-        self.parameter_layout.addRow(
-            "",
-            self.initialization_group
-        )
+        self.new_run_start_buttons.buttonToggled.connect(
+            lambda _button, _checked: self.update_new_run_start_controls())
+        self.set_new_run_start_mode(self.training_settings["new_run_start_mode"])
+        self.parameter_layout.addRow(self.start_options_widget)
+        self.parameter_layout.addRow(self.initialization_group)
 
         # Gruppe: fachliche Parameter des Trainings.
         self.training_values_group = QGroupBox(
@@ -726,9 +701,9 @@ class TrainingDialog(QDialog):
         training_values_font.setBold(True)
         self.training_values_group.setFont(training_values_font)
         self.training_values_layout = QFormLayout(self.training_values_group)
-        self.training_values_layout.setContentsMargins(9, 8, 9, 8)
+        self.training_values_layout.setContentsMargins(9, 5, 9, 5)
         self.training_values_layout.setHorizontalSpacing(12)
-        self.training_values_layout.setVerticalSpacing(5)
+        self.training_values_layout.setVerticalSpacing(2)
         self.solver_combo = QComboBox()
         self.solver_combo.addItem(text("adam.solver.sgd"), "sgd")
         self.solver_combo.addItem(text("adam.solver.adam"), "adam")
@@ -791,9 +766,9 @@ class TrainingDialog(QDialog):
         execution_font.setBold(True)
         self.execution_group.setFont(execution_font)
         self.execution_layout = QFormLayout(self.execution_group)
-        self.execution_layout.setContentsMargins(9, 8, 9, 8)
+        self.execution_layout.setContentsMargins(9, 5, 9, 5)
         self.execution_layout.setHorizontalSpacing(12)
-        self.execution_layout.setVerticalSpacing(5)
+        self.execution_layout.setVerticalSpacing(2)
         self.execution_info_button = self.create_group_info_button(
             self.execution_group,
             "training.info.execution.title",
@@ -814,20 +789,40 @@ class TrainingDialog(QDialog):
         self.weight_pair_button.setToolTip(text("trajectory.select_title"))
         self.weight_pair_button.clicked.connect(self.choose_weight_pair)
         row = QWidget()
+        self.weight_trajectory_row = row
+        row.setMinimumHeight(24)
         row_layout = QHBoxLayout(row); row_layout.setContentsMargins(0,0,32,0)
-        row_layout.addWidget(self.record_weight_trajectory, 1); row_layout.addWidget(self.weight_pair_button)
+        row_layout.addWidget(self.record_weight_trajectory, 1)
         self.execution_layout.addRow("", row)
+        self.weight_pair_button.setParent(self.execution_group)
         available = {c.id for c in self.network.get_connections()}
         self.record_weight_trajectory.setChecked(bool(self.training_settings.get("record_weight_trajectory"))
             and valid_pair(self.weight_trajectory_pair) and set(self.weight_trajectory_pair).issubset(available))
         self.record_weight_trajectory.setEnabled(len(available) >= 2)
         self.weight_pair_button.setEnabled(self.record_weight_trajectory.isChecked())
         self.record_weight_trajectory.toggled.connect(self.weight_recording_toggled)
+        self.demonstration_enabled = QCheckBox(text("training.demonstration.enable"))
+        self.demonstration_delay = QSpinBox()
+        self.demonstration_delay.setRange(1, 1000)
+        self.demonstration_delay.setValue(10)
+        self.demonstration_delay.setSuffix(" ms")
+        self.demonstration_delay.setMaximumWidth(85)
+        self.demonstration_delay.setToolTip(text("training.demonstration.delay_hint"))
+        self.demonstration_delay.setEnabled(False)
+        self.demonstration_enabled.toggled.connect(self.demonstration_changed)
+        self.demonstration_row = QWidget()
+        demonstration_layout = QHBoxLayout(self.demonstration_row)
+        demonstration_layout.setContentsMargins(0, 0, 32, 0)
+        demonstration_layout.addWidget(self.demonstration_enabled)
+        demonstration_layout.addWidget(QLabel(text("training.demonstration.pause")))
+        demonstration_layout.addWidget(self.demonstration_delay)
+        demonstration_layout.addStretch()
+        self.execution_layout.addRow(text("training.demonstration.label"), self.demonstration_row)
 
         self.left_training_container = QWidget()
         self.left_training_layout = QVBoxLayout(self.left_training_container)
         self.left_training_layout.setContentsMargins(0, 0, 0, 0)
-        self.left_training_layout.setSpacing(8)
+        self.left_training_layout.setSpacing(6)
         self.left_training_layout.addWidget(self.parameter_group)
         self.left_training_layout.addWidget(self.training_values_group)
         self.left_training_layout.addWidget(self.execution_group)
@@ -852,8 +847,8 @@ class TrainingDialog(QDialog):
         self.result_layout = QFormLayout(
             self.result_group
         )
-        self.result_layout.setContentsMargins(9, 8, 9, 8)
-        self.result_layout.setVerticalSpacing(5)
+        self.result_layout.setContentsMargins(9, 5, 9, 5)
+        self.result_layout.setVerticalSpacing(2)
         self.error_metric_combo = QComboBox()
         self.error_metric_combo.addItem(text("training.metric.mse"), "mse")
         self.error_metric_combo.addItem(text("training.metric.maximum"), "maximum")
@@ -1006,7 +1001,8 @@ class TrainingDialog(QDialog):
         epoch_time_layout.setContentsMargins(0, 0, 0, 0)
         epoch_time_layout.setSpacing(6)
         epoch_time_layout.addWidget(self.result_epochs, 1)
-        epoch_time_layout.addWidget(QLabel(text("training.result.elapsed")))
+        self.result_elapsed_label = QLabel(text("training.result.elapsed"))
+        epoch_time_layout.addWidget(self.result_elapsed_label)
         epoch_time_layout.addWidget(self.result_elapsed_time, 1)
         self.result_epoch_time = QLineEdit()
         self.result_epoch_time.setReadOnly(True)
@@ -1026,47 +1022,31 @@ class TrainingDialog(QDialog):
         )
 
 
-        self.result_layout.addRow(
-            text("training.result.status"),
-            self.result_status
-        )
-
-        self.plateau_warning_container = QWidget()
-        self.plateau_warning_layout = QHBoxLayout(
-            self.plateau_warning_container
-        )
-        self.plateau_warning_layout.setContentsMargins(0, 0, 0, 0)
-        self.plateau_warning_layout.setSpacing(4)
-        self.plateau_warning_label = QLabel(
-            text("training.plateau_warning.text")
-        )
-        self.plateau_warning_label.setWordWrap(True)
-        self.plateau_warning_label.setStyleSheet(
-            "QLabel {"
-            "background-color: #fff2be;"
-            "color: #7a4700;"
-            "border: 1px solid #d6a53a;"
-            "border-radius: 4px;"
-            "padding: 7px;"
-            "}"
-        )
-        self.plateau_warning_layout.addWidget(self.plateau_warning_label, 1)
-        self.plateau_warning_close_button = QPushButton("×")
-        self.plateau_warning_close_button.setToolTip(
-            text("training.plateau_warning.close_tooltip")
-        )
-        self.plateau_warning_close_button.setFixedSize(24, 24)
-        self.plateau_warning_close_button.setFlat(True)
-        self.plateau_warning_close_button.clicked.connect(
-            self.dismiss_plateau_warning
-        )
-        self.plateau_warning_layout.addWidget(
-            self.plateau_warning_close_button,
-            0,
-            Qt.AlignmentFlag.AlignTop,
-        )
-        self.plateau_warning_container.setVisible(False)
-        self.result_layout.addRow(self.plateau_warning_container)
+        self.plateau_warning_button = QPushButton("!")
+        self.plateau_warning_button.setFixedSize(26, 24)
+        self.plateau_warning_button.setAccessibleName(text("training.warnings.open"))
+        self.plateau_warning_button.setToolTip(text("training.warnings.open"))
+        self.plateau_warning_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        policy = self.plateau_warning_button.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.plateau_warning_button.setSizePolicy(policy)
+        self.plateau_warning_seen = False
+        self.plateau_warning_highlight = False
+        self.style_plateau_warning_button()
+        self.plateau_warning_button.clicked.connect(self.show_plateau_warning)
+        self.plateau_warning_timer = QTimer(self)
+        self.plateau_warning_timer.setInterval(650)
+        self.plateau_warning_timer.timeout.connect(self.pulse_plateau_warning)
+        self.finished.connect(self.plateau_warning_timer.stop)
+        self.plateau_warning_button.hide()
+        self.result_status_container = QWidget()
+        status_layout = QHBoxLayout(self.result_status_container)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(5)
+        status_layout.addWidget(self.result_status, 1)
+        status_layout.addWidget(self.plateau_warning_button)
+        self.set_plateau_warning_visible(False)
+        self.result_layout.addRow(text("training.result.status"), self.result_status_container)
 
         for result_field in (
             self.result_mse,
@@ -1194,6 +1174,12 @@ class TrainingDialog(QDialog):
             text("training.characteristic.output")
         )
         self.training_characteristic_output = QComboBox()
+        # Axis names belong in the popup, not in the dialog's minimum width.
+        for combo in (self.training_characteristic_input,
+                      self.training_characteristic_output):
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
         self.training_characteristic_reference_label = QLabel(
             text("training.characteristic.reference")
         )
@@ -1219,17 +1205,27 @@ class TrainingDialog(QDialog):
         characteristic_controls_layout.addWidget(
             self.training_characteristic_reference
         )
-        self.training_characteristic_controls.hide()
-        self.error_chart_controls_layout.insertWidget(
-            0, self.training_characteristic_controls, 1
-        )
-        self.error_chart_layout.addLayout(
-            self.error_chart_controls_layout
-        )
+        # Keep one stable toolbar and plot area for every chart type. A stack
+        # also prevents temporary double allocation while switching pages.
+        self.error_chart_controls = QWidget()
+        self.error_chart_controls_layout.setContentsMargins(0, 0, 0, 0)
+        self.error_chart_controls.setLayout(self.error_chart_controls_layout)
+        self.empty_chart_controls = QWidget()
+        self.chart_controls_stack = QStackedWidget()
+        for controls in (self.error_chart_controls,
+                         self.training_characteristic_controls,
+                         self.empty_chart_controls):
+            self.chart_controls_stack.addWidget(controls)
+        self.chart_controls_stack.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.error_chart_layout.addWidget(self.chart_controls_stack)
+        self.chart_stack = QStackedWidget()
+        self.error_chart_layout.addWidget(self.chart_stack, 1)
 
         self.error_chart = TrainingErrorChart(
             language_manager=self.language
         )
+        self._normal_training_chart_interval = self.error_chart.minimum_update_interval
         self.error_chart.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
@@ -1241,7 +1237,7 @@ class TrainingDialog(QDialog):
         self.error_chart.set_full_comparison_runs(
             self.comparison_full_length
         )
-        self.error_chart_layout.addWidget(
+        self.chart_stack.addWidget(
             self.error_chart
         )
         self.training_characteristic_plot = CharacteristicPlot(
@@ -1263,19 +1259,12 @@ class TrainingDialog(QDialog):
         self.training_characteristic_notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.training_characteristic_notice.setMinimumHeight(190)
         self.training_characteristic_notice.setMargin(16)
-        self.training_characteristic_notice.hide()
-        self.error_chart_layout.addWidget(self.training_characteristic_notice, 1)
-        self.training_characteristic_plot.hide()
-        self.error_chart_layout.addWidget(
+        self.chart_stack.addWidget(self.training_characteristic_notice)
+        self.chart_stack.addWidget(
             self.training_characteristic_plot
         )
-        self.error_chart_layout.setStretch(0, 0)
-        self.error_chart_layout.setStretch(1, 1)
-        self.error_chart_layout.setStretch(2, 1)
-        self.error_chart_layout.setStretch(3, 1)
         self.weight_trajectory_plot = WeightTrajectoryPlot(self.language)
-        self.weight_trajectory_plot.hide()
-        self.error_chart_layout.addWidget(self.weight_trajectory_plot, 1)
+        self.chart_stack.addWidget(self.weight_trajectory_plot)
         self.comparison_legend = QLabel(self.error_chart_group)
         self.comparison_legend.setWordWrap(False)
         self.comparison_legend.setFont(comparison_font)
@@ -1302,6 +1291,11 @@ class TrainingDialog(QDialog):
             self.training_characteristic_selection_changed
         )
         self.error_chart_controls_layout.insertWidget(3, self.comparison_legend)
+        self.chart_controls_stack.ensurePolished()
+        self.chart_controls_stack.setFixedHeight(max(
+            controls.sizeHint().height()
+            for controls in (self.error_chart_controls,
+                             self.training_characteristic_controls)))
 
         self.error_chart_start = QLabel(
             text("training.chart.start_error", value="–"),
@@ -1400,11 +1394,6 @@ class TrainingDialog(QDialog):
         self.stop_button = QPushButton(
             text("training.button.stop")
         )
-        # Ausreichend Platz für den späteren Text „Fortsetzen“, damit
-        # sich das Trainingsfenster beim Anhalten nicht verbreitert.
-        self.stop_button.setMinimumWidth(
-            90
-        )
         self.stop_button.setEnabled(
             False
         )
@@ -1412,22 +1401,12 @@ class TrainingDialog(QDialog):
         self.continue_button = QPushButton(
             text("training.button.resume")
         )
-        self.continue_button.setMinimumWidth(
-            90
-        )
         self.continue_button.setEnabled(
             False
         )
         self.continue_button.setToolTip(
             text("training.button.resume_tooltip")
         )
-        self.repeat_initialization_button = QPushButton(
-            text("training.button.repeat_initialization")
-        )
-        self.repeat_initialization_button.setToolTip(
-            text("training.button.repeat_initialization_tooltip")
-        )
-        self.repeat_initialization_button.setEnabled(False)
         self.test_network_button = QPushButton(
             text("training.button.test_network")
         )
@@ -1447,6 +1426,10 @@ class TrainingDialog(QDialog):
         self.delete_run_button.setToolTip(text("training.button.delete_run_tooltip"))
         self.delete_run_button.setEnabled(False)
         self.delete_run_button.clicked.connect(self.delete_current_training_run)
+
+        self.undo_continuation_button = QPushButton(text("training.button.undo_continuation"))
+        self.undo_continuation_button.setEnabled(False)
+        self.undo_continuation_button.clicked.connect(self.undo_last_continuation)
 
         self.training_buttons = [
             self.start_epochs_button,
@@ -1482,9 +1465,6 @@ class TrainingDialog(QDialog):
 
         self.continue_button.clicked.connect(
             self.continue_selected_training
-        )
-        self.repeat_initialization_button.clicked.connect(
-            self.repeat_with_same_initialization
         )
         self.test_network_button.clicked.connect(
             self.test_network
@@ -1526,12 +1506,12 @@ class TrainingDialog(QDialog):
         )
         training_control_layout = QHBoxLayout(self.training_control_group)
         training_control_layout.setContentsMargins(8, 5, 8, 3)
-        training_control_layout.setSpacing(4)
-        training_control_layout.addWidget(self.repeat_initialization_button)
-        training_control_layout.addStretch(1)
+        training_control_layout.setSpacing(3)
         training_control_layout.addWidget(self.start_epochs_button)
         training_control_layout.addWidget(self.continue_button)
         training_control_layout.addWidget(self.stop_button)
+        training_control_layout.addStretch(1)
+        training_control_layout.addWidget(self.undo_continuation_button)
         training_control_layout.addWidget(self.delete_run_button)
         for button in (self.stop_button, self.continue_button):
             button.setMinimumWidth(button.sizeHint().width())
@@ -1547,6 +1527,7 @@ class TrainingDialog(QDialog):
             )
         )
         training_control_layout.addWidget(self.training_control_info)
+        self.update_new_run_start_controls()
 
         self.training_control_widgets = [
             self.training_target_group,
@@ -1726,7 +1707,7 @@ class TrainingDialog(QDialog):
 
         self.content_layout = QGridLayout()
         self.content_layout.setSpacing(
-            12
+            8
         )
         self.data_group.setMaximumWidth(
             540
@@ -1800,6 +1781,7 @@ class TrainingDialog(QDialog):
         self.main_layout.addLayout(
             self.content_layout
         )
+        self.apply_training_ui_settings(self.training_ui_settings, resize=False)
 
         # Die Vollansicht bleibt auch auf kleineren Notebookbildschirmen
         # vollständig innerhalb der verfügbaren Arbeitsfläche. Auf größeren
@@ -1821,6 +1803,25 @@ class TrainingDialog(QDialog):
         # unterdrückt, auch wenn ein Steuerelement sie später aktualisiert.
         for widget in self.findChildren(QWidget):
             widget.installEventFilter(self)
+        self._preparation_progress = None
+        if preparation_progress:
+            preparation_progress("training.open.progress.interface", 75)
+
+    def apply_training_ui_settings(self, ui_settings, *, resize=True):
+        self.training_ui_settings = Settings.normalize_ui_settings(ui_settings)
+        monitor = self.training_ui_settings["show_training_monitor"]
+        demonstration = self.training_ui_settings["show_training_demonstration"]
+        self.execution_layout.setRowVisible(self.monitor_training_data, monitor)
+        self.monitor_training_data.setEnabled(monitor)
+        self.monitor_view_button.setVisible(monitor and self.compact_mode)
+        if not monitor:
+            self.monitor_training_data.setChecked(False)
+        self.execution_layout.setRowVisible(self.demonstration_row, demonstration)
+        if not demonstration:
+            self.demonstration_enabled.setChecked(False)
+        self.position_group_info_button(self.execution_group)
+        if resize:
+            self.schedule_training_layout_resize()
 
     def sync_training_area_heights(self):
         """Richtet die Unterkanten der linken Gruppen und der Kurve aus."""
@@ -1902,6 +1903,12 @@ class TrainingDialog(QDialog):
         self.setMaximumSize(maximum_width, fixed_height)
         self.resize(target_width, fixed_height)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Native frame margins are reliable after the window has been shown.
+        if not self.compact_mode and not self.minimal_mode:
+            QTimer.singleShot(0, self, self.resize_after_training_layout_change)
+
     def resize_full_view(self, top_left=None, preferred_width=None):
         """Wendet die lesbaren Größenbegrenzungen der Vollansicht an."""
 
@@ -1917,9 +1924,13 @@ class TrainingDialog(QDialog):
             preferred_height,
             self.minimumSizeHint().height(),
         )
+        # Include the native title bar and borders in the agreed overall limit.
+        frame_height = max(0, self.frameGeometry().height() - self.height())
+        required_height = min(required_height, 831 - frame_height)
+        required_width = max(1000, self.minimumSizeHint().width())
         self.apply_window_size_limits(
-            1000,
-            1184,
+            required_width,
+            max(1184, required_width),
             required_height,
             preferred_width=preferred_width,
         )
@@ -2057,6 +2068,9 @@ class TrainingDialog(QDialog):
     def monitoring_checkbox_changed(self, enabled):
         """Übernimmt den Monitoring-Haken auch während des Trainings sofort."""
 
+        if enabled and not self.training_ui_settings["show_training_monitor"]:
+            self.monitor_training_data.setChecked(False)
+            return
         enabled = bool(enabled)
         self.fast_mode.setChecked(not enabled)
         self.sync_compact_monitor_button(
@@ -2124,7 +2138,7 @@ class TrainingDialog(QDialog):
                 )
             )
         run_text = (
-            str(self.current_run_id)
+            str(self.visible_training_run_number())
             if self.current_run_id is not None
             else "–"
         )
@@ -2212,7 +2226,7 @@ class TrainingDialog(QDialog):
             True
         )
         self.monitor_view_button.setVisible(
-            True
+            self.training_ui_settings["show_training_monitor"]
         )
         self.minimal_epoch_label.setVisible(
             False
@@ -2295,12 +2309,15 @@ class TrainingDialog(QDialog):
             430,
             self.minimumSizeHint().height()
         )
+        required_width = max(760, self.minimumSizeHint().width())
         self.apply_window_size_limits(
-            760,
-            1184,
+            required_width,
+            max(1184, required_width),
             required_height,
             preferred_width=self.width(),
         )
+        # Die Mindesthöhe schützt die Bedienelemente; mehr Platz erhält die Kurve.
+        self.setMaximumHeight(self.available_window_size()[1])
         self.move(
             top_left
         )
@@ -2476,9 +2493,7 @@ class TrainingDialog(QDialog):
         self.scaling_warning_label.setVisible(
             bool(self.scaling_warning_label.text())
         )
-        self.imbalance_warning_label.setVisible(
-            self.imbalance_warning_present
-        )
+        self.imbalance_warning_label.setVisible(False)
         self.data_group.setVisible(
             True
         )
@@ -2535,6 +2550,7 @@ class TrainingDialog(QDialog):
 
         return {
             "initialize_network": False,
+            "new_run_start_mode": "current",
             "weight_initialization": "auto",
             "bias_initialization": "zero",
             "learning_rate": 0.01,
@@ -2572,6 +2588,13 @@ class TrainingDialog(QDialog):
                 if key in training_settings:
                     normalized[key] = training_settings[key]
 
+            if "new_run_start_mode" not in training_settings:
+                normalized["new_run_start_mode"] = (
+                    "fresh" if normalized["initialize_network"] else "current")
+        if normalized["new_run_start_mode"] not in {"fresh", "repeat", "current"}:
+            normalized["new_run_start_mode"] = "current"
+        normalized["initialize_network"] = normalized["new_run_start_mode"] == "fresh"
+
         return normalized
 
     def get_training_settings(self):
@@ -2581,6 +2604,7 @@ class TrainingDialog(QDialog):
         """
 
         return {
+            "new_run_start_mode": self.new_run_start_mode(),
             "initialize_network": (
                 self.initialize_network.isChecked()
             ),
@@ -2630,10 +2654,19 @@ class TrainingDialog(QDialog):
             normalized = 1
         self.next_training_run_id = max(1, normalized)
 
+    def visible_training_run_number(self):
+        if self.current_run_id is None:
+            return None
+        history = getattr(self.parent(), "training_history", [])
+        existing = next((run for run in history if run.get("run_id") == self.current_run_id), None)
+        if existing is not None:
+            return run_number(existing)
+        return getattr(self, "current_run_display_number", None) or self.current_run_id
+
     def update_training_run_label(self):
         """Zeigt Nummer und ursprünglichen Startzeitpunkt des aktuellen Laufs."""
 
-        self.error_chart.run_id = self.current_run_id
+        self.error_chart.run_id = self.visible_training_run_number()
         self.error_chart.update()
         if hasattr(self, "comparison_legend"):
             self.refresh_comparison_runs()
@@ -2655,7 +2688,7 @@ class TrainingDialog(QDialog):
         self.training_run_label.setText(
             self.language.text(
                 "training.run.info",
-                run=self.current_run_id,
+                run=self.visible_training_run_number(),
                 date=date_text,
                 time=time_text,
             )
@@ -2670,6 +2703,9 @@ class TrainingDialog(QDialog):
             if parent is not None and hasattr(parent, "reserve_training_run_id")
             else self.next_training_run_id)
         self.next_training_run_id = self.current_run_id + 1
+        self.current_run_display_number = next_number(
+            getattr(parent, "training_history", []), self.current_run_id,
+            getattr(parent, "training_run_numbering", False))
         self.current_run_timestamp = datetime.now().isoformat(
             timespec="seconds"
         )
@@ -2726,8 +2762,14 @@ class TrainingDialog(QDialog):
             y_position,
         )
         button.raise_()
+        if group is getattr(self, "execution_group", None) and hasattr(self, "weight_trajectory_row"):
+            row = self.weight_trajectory_row
+            self.weight_pair_button.move(button.x(), row.y() + max(0, (row.height() - 24) // 2))
+            self.weight_pair_button.raise_()
 
-    def show_training_information(self, title_key, message_key):
+    def show_training_information(self, title_key, message_key, *, message_text=None,
+                                  allow_dismiss=False,
+                                  dismiss_key="training.plateau_warning.dismiss"):
         """Zeigt eine schlanke, tonlose Bedienerklärung im Programmstil."""
 
         dialog = QDialog(self)
@@ -2737,7 +2779,7 @@ class TrainingDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
 
-        explanation = QLabel(self.language.text(message_key))
+        explanation = QLabel(self.language.text(message_key) if message_text is None else message_text)
         explanation.setWordWrap(True)
         explanation.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -2748,6 +2790,10 @@ class TrainingDialog(QDialog):
         )
         layout.addWidget(explanation)
 
+        if allow_dismiss:
+            hide_note = QCheckBox(self.language.text(dismiss_key))
+            layout.addWidget(hide_note)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.button(QDialogButtonBox.StandardButton.Close).setText(
             self.language.text("common.close")
@@ -2755,6 +2801,8 @@ class TrainingDialog(QDialog):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.exec()
+        if allow_dismiss and hide_note.isChecked():
+            self.dismiss_plateau_warning()
 
     def eventFilter(self, watched, event):
         """Wählt das Epochenfeld auch bei einem Klick ohne Wertänderung."""
@@ -2773,11 +2821,11 @@ class TrainingDialog(QDialog):
                 return True
 
         if event.type() == QEvent.Type.ToolTip:
-            return True
+            return watched is not getattr(self, "result_elapsed_time", None)
 
         if (
             watched in self.group_info_buttons
-            and event.type() == QEvent.Type.Resize
+            and event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest, QEvent.Type.Show)
         ):
             self.position_group_info_button(watched)
 
@@ -2839,7 +2887,7 @@ class TrainingDialog(QDialog):
         self.weight_pair_button.setEnabled(data is not None and not self.is_training)
 
     def refresh_weight_trajectory(self):
-        title = (self.language.text("trajectory.run", run=self.current_run_id,
+        title = (self.language.text("trajectory.run", run=self.visible_training_run_number(),
                  solver=self.language.text("adam.solver." + self.current_run_solver))
                  if self.current_run_id is not None else None)
         self.weight_trajectory_plot.set_trajectory(self.current_run_weight_trajectory, title)
@@ -2857,8 +2905,6 @@ class TrainingDialog(QDialog):
         self.learning_rate.setValue(self._solver_rates[selected])
         self._selected_solver = selected
         self.update_solver_controls()
-        if self.current_run_id is not None and selected != self.current_run_solver:
-            self.initialize_network.setChecked(False)
         if hasattr(self, "content_layout"):
             self.schedule_training_layout_resize()
 
@@ -2891,12 +2937,41 @@ class TrainingDialog(QDialog):
             epochs_selected and not self.is_training
         )
 
+    def new_run_start_mode(self):
+        return next((mode for mode, radio in self.new_run_start_options.items()
+                     if radio.isChecked()), "current")
+
+    def set_new_run_start_mode(self, mode):
+        self.new_run_start_options.get(mode, self.current_learning_state_option).setChecked(True)
+        self.update_new_run_start_controls()
+
+    def update_new_run_start_controls(self, enabled=None):
+        enabled = not self.is_training if enabled is None else bool(enabled)
+        repeat_available = (self.current_run_id is not None
+                            and self.training_state_is_compatible(self.current_run_initial_state))
+        self.initialize_network.setEnabled(enabled)
+        self.current_learning_state_option.setEnabled(enabled)
+        self.same_initialization_option.setEnabled(enabled and repeat_available)
+        self.initialization_group.setEnabled(enabled and self.initialize_network.isChecked())
+        if hasattr(self, "start_epochs_button"):
+            self.start_epochs_button.setEnabled(
+                enabled and (self.new_run_start_mode() != "repeat" or repeat_available))
+
     def start_selected_training(self):
         """Startet bewusst einen neuen Lauf mit dem gewählten Trainingsziel."""
 
+        if self.is_training:
+            return
+        if self.new_run_start_mode() == "repeat":
+            self.repeat_with_same_initialization()
+            return
         self.monitor_training_data.setChecked(False)
         maximum_epochs, stop_at_limit = self.selected_training_target()
-        self.execute_training(maximum_epochs, stop_at_limit)
+        if self.new_run_start_mode() == "current":
+            self.execute_training(maximum_epochs, stop_at_limit,
+                initial_state=self.capture_training_state(), new_run_start_mode="current")
+        else:
+            self.execute_training(maximum_epochs, stop_at_limit)
 
     def selected_training_target(self):
         """Liefert Epochenzahl und Abbruchart der sichtbaren Zielauswahl."""
@@ -3037,8 +3112,8 @@ class TrainingDialog(QDialog):
         if self.is_training or not self.current_run_can_continue:
             return None
 
-        if self.solver_combo.currentData() != self.current_run_solver:
-            return "changed"
+        selected_solver = self.solver_combo.currentData()
+        solver_changed = selected_solver != self.current_run_solver
 
         original_rate = self.current_run_learning_rate
         if original_rate is None:
@@ -3062,20 +3137,34 @@ class TrainingDialog(QDialog):
             rel_tol=1e-12,
             abs_tol=1e-12,
         )
-        if learning_rate_changed or (momentum_changed and self.current_run_solver == "sgd"):
+        if solver_changed or learning_rate_changed or (momentum_changed and selected_solver == "sgd"):
+            def display_number(value):
+                result = format_number(value)
+                return result.replace(".", ",") if self.language.current_language == "de" else result
+
+            changes = []
+            if solver_changed:
+                changes.append(self.language.text("adam.solver.label") + " "
+                    + self.language.text("adam.solver." + self.current_run_solver)
+                    + " → " + self.language.text("adam.solver." + selected_solver))
+            if learning_rate_changed:
+                changes.append(self.language.text("training.parameters.learning_rate") + " "
+                    + display_number(original_rate) + " → " + display_number(self.learning_rate.value()))
+            if ((momentum_changed and selected_solver == "sgd")
+                    or (solver_changed and "sgd" in (self.current_run_solver, selected_solver))):
+                changes.append(self.language.text("training.parameters.momentum") + " "
+                    + (display_number(original_momentum) if self.current_run_solver == "sgd" else "—")
+                    + " → " + (display_number(self.momentum.value()) if selected_solver == "sgd" else "—"))
             message_box = QMessageBox(self)
             message_box.setIcon(QMessageBox.Icon.Question)
             message_box.setWindowTitle(
                 self.language.text("training.resume.parameters_title")
             )
             message_box.setText(
-                self.language.text(
-                    "adam.resume.parameters_changed" if self.current_run_solver == "adam"
-                    else "training.resume.parameters_changed",
-                    learning_rate=format_number(original_rate),
-                    momentum=format_number(original_momentum),
-                )
+                self.language.text("training.resume.confirm_changes")
+                + "\n\n" + "\n".join(changes)
             )
+            message_box.setInformativeText(self.language.text("training.resume.linked_run_note"))
             restore_button = message_box.addButton(
                 self.language.text("training.resume.restore_and_continue"),
                 QMessageBox.ButtonRole.AcceptRole,
@@ -3084,13 +3173,16 @@ class TrainingDialog(QDialog):
                 self.language.text("training.resume.changed_and_continue"),
                 QMessageBox.ButtonRole.ActionRole,
             )
-            message_box.addButton(
+            cancel_button = message_box.addButton(
                 self.language.text("common.cancel"),
                 QMessageBox.ButtonRole.RejectRole,
             )
+            message_box.setDefaultButton(cancel_button)
+            message_box.setEscapeButton(cancel_button)
             message_box.exec()
             clicked_button = message_box.clickedButton()
             if clicked_button is restore_button:
+                self.solver_combo.setCurrentIndex(self.solver_combo.findData(self.current_run_solver))
                 self.learning_rate.setValue(original_rate)
                 self.momentum.setValue(original_momentum)
                 return "continue"
@@ -3157,7 +3249,58 @@ class TrainingDialog(QDialog):
     def delete_current_training_run(self):
         if self.is_training or self.current_run_id is None:
             return
+        with TrainingRunProgress(self.parent() or self, self.language) as progress:
+            self._delete_current_training_run(progress)
+
+    def undo_last_continuation(self):
+        """Return to the end of the preceding section, preserving the run itself."""
+        parent = self.parent()
+        if self.is_training or parent is None or not hasattr(parent, "undo_training_continuation"):
+            return
+        if not parent.can_undo_training_continuation(
+                self.current_run_id, self.current_run_completed_epochs):
+            return
+        entry = next(item for item in parent.training_history
+                     if item.get("run_id") == self.current_run_id)
+        target_epochs = entry["continuation_checkpoints"][-1]["completed_epochs"]
+        if not self.confirm_undo_continuation(target_epochs):
+            return
+        with TrainingRunProgress(parent, self.language) as progress:
+            progress.phase("training.undo.progress")
+            restored = parent.undo_training_continuation(
+                self.current_run_id, self.current_run_completed_epochs)
+            if restored is not None:
+                editor_state = parent.capture_training_editor_state()
+                self.display_loaded_training_run(restored, progress=progress)
+                self.apply_training_editor_settings(parent.training_settings)
+                # Result checks reset runtime inputs; retain the restored persisted values.
+                parent.restore_training_editor_state(
+                    {"before": editor_state, "after": editor_state}, editor_state)
+                parent.training_settings = self.get_training_settings()
+                self.reset_plateau_detection()
+                self.refresh_comparison_runs()
+                parent.reconcile_training_undo_modified_state()
+            self.set_training_controls_enabled(True)
+
+    def confirm_undo_continuation(self, target_epochs):
+        message = QMessageBox(self)
+        message.setIcon(QMessageBox.Icon.Question)
+        message.setWindowTitle(self.language.text("training.undo.confirm_title"))
+        message.setText(self.language.text("training.undo.confirm_text",
+            current=self.current_run_completed_epochs, previous=target_epochs))
+        undo_button = message.addButton(
+            self.language.text("training.button.undo_continuation"),
+            QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = message.addButton(
+            self.language.text("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        message.setDefaultButton(cancel_button)
+        message.setEscapeButton(cancel_button)
+        message.exec()
+        return message.clickedButton() is undo_button
+
+    def _delete_current_training_run(self, progress):
         self.load_previous_training_run(delete_run_id=self.current_run_id)
+        progress.phase("history.progress.results")
         self.refresh_comparison_runs()
         parent = self.parent()
         if parent is not None:
@@ -3165,6 +3308,13 @@ class TrainingDialog(QDialog):
                 max((entry.get("run_id", 0) for entry in getattr(parent, "training_history", [])), default=0)) + 1)
 
     def load_previous_training_run(self, *, delete_run_id=None):
+        parent = self.parent()
+        if parent is None or not hasattr(parent, "open_training_history"):
+            return
+        with TrainingRunProgress(parent, self.language) as progress:
+            return self._load_previous_training_run(delete_run_id=delete_run_id, progress=progress)
+
+    def _load_previous_training_run(self, *, delete_run_id=None, progress):
         """Nutzt die zentrale Historie zum Wiederherstellen eines Netzstandes."""
 
         parent = self.parent()
@@ -3174,11 +3324,25 @@ class TrainingDialog(QDialog):
                           else parent.open_training_history(delete_run_id=delete_run_id))
         if not isinstance(restored_entry, dict):
             return
+        self.display_loaded_training_run(restored_entry, progress=progress)
+
+    def display_loaded_training_run(self, restored_entry, *, progress):
+        """Apply the same settings and results after history load and rollback."""
+        parent = self.parent()
+        progress.phase("history.progress.results")
         settings = self.normalize_training_settings(
             getattr(parent, "training_settings", None)
         )
+        self.apply_training_editor_settings(settings)
+        self.network.reset_runtime_values()
+        for neuron in self.network.get_neurons():
+            neuron.update()
+        self.show_restored_training_run(restored_entry, preparation_progress=progress.records)
+
+    def apply_training_editor_settings(self, settings):
+        settings = self.normalize_training_settings(settings)
         self.restore_solver_selection(settings.get("solver", "sgd"))
-        self.initialize_network.setChecked(settings["initialize_network"])
+        self.set_new_run_start_mode(settings["new_run_start_mode"])
         self.learning_rate.setValue(settings["learning_rate"])
         self.momentum.setValue(settings.get("momentum", 0.0))
         self.error_limit.setValue(settings["error_limit"])
@@ -3201,12 +3365,11 @@ class TrainingDialog(QDialog):
                 settings["bias_initialization"]
             )
         ))
-        self.network.reset_runtime_values()
-        for neuron in self.network.get_neurons():
-            neuron.update()
-        self.show_restored_training_run(restored_entry)
+        scale_index = self.error_chart_scale.findData(settings["error_chart_scale"])
+        if scale_index >= 0:
+            self.error_chart_scale.setCurrentIndex(scale_index)
 
-    def show_restored_training_run(self, history_entry):
+    def show_restored_training_run(self, history_entry, *, preparation_progress=None):
         """Zeigt Ergebnis und Fehlerkurve eines wiederhergestellten Laufs."""
 
         if history_entry.get("invalidated_reason"):
@@ -3222,6 +3385,8 @@ class TrainingDialog(QDialog):
             elapsed_seconds = float(history_entry.get("elapsed_seconds", 0.0))
         except (TypeError, ValueError):
             return
+
+        self.reset_plateau_detection()
 
         curve_points = []
         for point in history_entry.get("curve_points", []):
@@ -3269,6 +3434,7 @@ class TrainingDialog(QDialog):
         except (TypeError, ValueError):
             self.current_run_id = None
         self.current_run_weight_trajectory = deepcopy(history_entry.get("weight_trajectory"))
+        self.current_run_display_number = run_number(history_entry)
         self.restore_weight_recording_controls(self.current_run_weight_trajectory)
         self.current_run_solver = history_entry.get("solver", "sgd")
         self.refresh_weight_trajectory()
@@ -3286,6 +3452,7 @@ class TrainingDialog(QDialog):
             requested_epochs,
         )
         self.current_run_elapsed_seconds = max(0.0, elapsed_seconds)
+        self.current_run_demo_wait_seconds = max(0.0, float(history_entry.get("demonstration_wait_seconds", 0.0)))
         self.current_run_initialized = bool(
             history_entry.get("initialized", False)
         )
@@ -3345,13 +3512,17 @@ class TrainingDialog(QDialog):
         self.result_start_mse.setText(format_number(start_error))
         self.result_mse.setText(format_number(end_error))
         self.result_epochs.setText(str(completed_epochs))
-        self.update_epoch_time_display()
+        self.update_epoch_time_display(
+            self.current_run_elapsed_seconds / self.current_run_completed_epochs
+            if self.current_run_completed_epochs > 0 else None
+        )
         self.result_max_error.setText(format_number(maximum_error))
         self.result_elapsed_time.setText(f"{elapsed_seconds:.1f} s")
+        self.update_training_time_tooltip()
         self.result_status.setText(str(history_entry.get("status_text", "")))
         self.maximum_error_details = None
         try:
-            metrics = self.calculate_dataset_metrics(update_display=False)
+            metrics = self.calculate_dataset_metrics(update_display=False, progress=preparation_progress)
             self.maximum_error_details = metrics.get("maximum_error_details")
         except (TypeError, ValueError):
             self.maximum_error_details = None
@@ -3377,6 +3548,7 @@ class TrainingDialog(QDialog):
         self.current_run_completed_epochs = 0
         self.current_run_requested_epochs = 0
         self.current_run_elapsed_seconds = 0.0
+        self.current_run_demo_wait_seconds = 0.0
         self.current_run_initialized = False
         self.current_run_learning_rate = None
         self.current_run_momentum = None
@@ -3457,7 +3629,7 @@ class TrainingDialog(QDialog):
         parts = [f'<span style="color:#2271a5">{self.language.text("training.comparison.current")}</span>']
         for run in selected:
             run_id = run["run_id"]
-            label = self.language.text("training.comparison.legend_run", run=run_id)
+            label = self.language.text("training.comparison.legend_run", run=number_for_id(self.comparison_runs, run_id))
             if self.error_chart.error_metric == "maximum" and not run.get("maximum_error_curve_points"):
                 label += " –"
             parts.append(f'<a href="{run_id}" style="color:{comparison_color(run_id)}">{label} ×</a>')
@@ -3490,21 +3662,10 @@ class TrainingDialog(QDialog):
     def update_error_metric(self, index=None):
         metric = self.error_metric_combo.currentData() or "mse"
         characteristic_visible = metric == "characteristic"
-        self.training_characteristic_notice.hide()
         trajectory_visible = metric == "trajectory"
-        self.weight_trajectory_plot.setVisible(trajectory_visible)
-        self.error_chart.setVisible(not characteristic_visible and not trajectory_visible)
-        self.training_characteristic_plot.setVisible(characteristic_visible)
-        self.training_characteristic_controls.setVisible(characteristic_visible)
-        for widget in (
-            self.comparison_button,
-            self.comparison_full_length_checkbox,
-            self.error_chart_info_button,
-            self.error_chart_y_axis_label,
-            self.error_chart_scale,
-        ):
-            widget.setVisible(not characteristic_visible and not trajectory_visible)
         if trajectory_visible:
+            self.chart_stack.setCurrentWidget(self.weight_trajectory_plot)
+            self.chart_controls_stack.setCurrentWidget(self.empty_chart_controls)
             self.comparison_legend.hide()
             if self.comparison_popup is not None:self.comparison_popup.hide()
             self.error_chart_group.setTitle(self.language.text("trajectory.title"))
@@ -3523,6 +3684,8 @@ class TrainingDialog(QDialog):
         self.error_chart_group.setTitle(
             self.language.text("training.chart.group")
         )
+        self.chart_stack.setCurrentWidget(self.error_chart)
+        self.chart_controls_stack.setCurrentWidget(self.error_chart_controls)
         self.error_chart.error_metric = metric
         self.refresh_comparison_runs()
         self.error_chart.update()
@@ -3594,9 +3757,12 @@ class TrainingDialog(QDialog):
                      and input_mapping.get("data_type") != "binary"
                      and output_mapping is not None
                      and output_mapping.get("data_type") != "binary")
-        self.training_characteristic_notice.setVisible(not supported)
-        self.training_characteristic_plot.setVisible(supported)
-        self.training_characteristic_controls.setVisible(supported)
+        self.chart_stack.setCurrentWidget(
+            self.training_characteristic_plot if supported
+            else self.training_characteristic_notice)
+        self.chart_controls_stack.setCurrentWidget(
+            self.training_characteristic_controls if supported
+            else self.empty_chart_controls)
         if not supported:
             self.training_characteristic_plot.set_data([], [])
             return False
@@ -3617,37 +3783,11 @@ class TrainingDialog(QDialog):
         minimum, maximum = ResultAnalysisDialog.characteristic_input_range(
             source, input_mapping
         )
-        snapshots = {
-            neuron: ResultAnalysisDialog.neuron_runtime_snapshot(neuron)
-            for neuron in self.network.get_neurons()
-        }
-        curve_points = []
-        try:
-            for index in range(101):
-                raw_input = minimum + (maximum - minimum) * index / 100
-                self.network.reset_runtime_values()
-                for mapping in self.input_columns:
-                    raw_value = (
-                        raw_input
-                        if mapping["neuron"].id == input_mapping["neuron"].id
-                        else reference_record[mapping["column_index"]]
-                    )
-                    mapping["neuron"].input_value = TrainingDataIO.scale_value(
-                        raw_value,
-                        mapping["calibration"],
-                        translator=self.language.text,
-                    )
-                self.network.forward_pass()
-                raw_output = TrainingDataIO.unscale_value(
-                    output_mapping["neuron"].output_value,
-                    output_mapping["calibration"],
-                    translator=self.language.text,
-                )
-                curve_points.append((raw_input, raw_output))
-        finally:
-            for neuron, values in snapshots.items():
-                for name, value in values.items():
-                    setattr(neuron, name, value)
+        xs = [minimum + (maximum - minimum) * index / 100 for index in range(101)]
+        fixed = {m["neuron"].id: reference_record[m["column_index"]] for m in self.input_columns}
+        curve_points = characteristic_points(self.network, self.input_columns, output_mapping,
+                                             input_mapping["neuron"].id, xs, fixed,
+                                             self.language.text)
 
         multiple_inputs = len(self.input_columns) > 1
         if multiple_inputs:
@@ -3961,10 +4101,37 @@ class TrainingDialog(QDialog):
             )
 
     def update_epoch_time_display(self, seconds=None):
-        """Dauer der letzten vollständigen Epoche einschließlich Fehlerauswertung."""
-        self.result_epoch_time.setText(
-            f"{max(0.0, seconds):.2f} s" if seconds is not None else "–"
-        )
+        """Epochendauer, bei geladenen Läufen der gespeicherte Durchschnitt."""
+        if seconds is None:
+            self.reset_demo_epoch_time_display()
+            self.result_epoch_time.setText("–")
+            return
+
+        seconds = max(0.0, seconds)
+        if self.is_training and self.demonstration_active():
+            self._demo_epoch_times.append(seconds)
+            now = time.monotonic()
+            if (self._last_demo_epoch_time_update is not None
+                    and now - self._last_demo_epoch_time_update < 0.25):
+                return
+            seconds = math.fsum(self._demo_epoch_times) / len(self._demo_epoch_times)
+            self._last_demo_epoch_time_update = now
+        else:
+            self.reset_demo_epoch_time_display()
+        self.set_epoch_time_text(seconds)
+
+    def reset_demo_epoch_time_display(self):
+        self._demo_epoch_times.clear()
+        self._last_demo_epoch_time_update = None
+
+    def set_epoch_time_text(self, seconds):
+        if seconds < 0.001:
+            value = f"{seconds * 1_000_000:.2f} µs"
+        elif seconds < 1.0:
+            value = f"{seconds * 1_000:.2f} ms"
+        else:
+            value = f"{seconds:.2f} s"
+        self.result_epoch_time.setText(value)
 
     def update_elapsed_time_display(
         self,
@@ -3992,17 +4159,76 @@ class TrainingDialog(QDialog):
         ):
             return
 
-        elapsed_seconds = max(
-            0.0,
-            self.training_elapsed_base
-            + current_time - self.training_start_time
-        )
+        elapsed_seconds = self.training_compute_elapsed(current_time)
 
         self.result_elapsed_time.setText(
             f"{elapsed_seconds:.1f} s"
         )
 
         self._last_elapsed_display_update = current_time
+        self.update_training_time_tooltip()
+
+    def demonstration_active(self):
+        return (self.training_ui_settings["show_training_demonstration"]
+                and self.demonstration_enabled.isChecked())
+
+    def demonstration_changed(self, checked):
+        if checked and not self.training_ui_settings["show_training_demonstration"]:
+            self.demonstration_enabled.setChecked(False)
+            return
+        self.reset_demo_epoch_time_display()
+        self.demonstration_delay.setEnabled(bool(checked))
+        if self.is_training:
+            self.error_chart.minimum_update_interval = (0.05 if checked
+                else getattr(self, "_normal_training_chart_interval", self.error_chart.minimum_update_interval))
+        self.update_training_time_tooltip()
+
+    def section_demonstration_wait(self, now):
+        return self.training_demo_wait_seconds + (
+            max(0.0, now - self._demo_wait_started_at)
+            if self._demo_wait_started_at is not None else 0.0)
+
+    def training_compute_elapsed(self, now=None):
+        if self.training_start_time is None:
+            return self.current_run_elapsed_seconds
+        now = time.monotonic() if now is None else now
+        return max(0.0, self.training_elapsed_base + now - self.training_start_time
+                   - self.section_demonstration_wait(now))
+
+    def update_training_time_tooltip(self):
+        if not hasattr(self, "result_elapsed_label"):
+            return
+        now = time.monotonic()
+        waiting = (self.training_wait_base + self.section_demonstration_wait(now)
+                   if self.training_start_time is not None else self.current_run_demo_wait_seconds)
+        computing = self.training_compute_elapsed(now)
+        self.result_elapsed_label.setText(self.language.text(
+            "training.demonstration.compute_label" if waiting > 0 or self.demonstration_active()
+            else "training.result.elapsed"))
+        self.result_elapsed_time.setToolTip(self.language.text("training.demonstration.times",
+            training=f"{computing:.1f}", wait=f"{waiting:.1f}", total=f"{computing + waiting:.1f}"))
+
+    def wait_for_demonstration(self):
+        """Wait between epochs while continuing to process controls and painting."""
+        if not self.demonstration_active() or self.stop_requested:
+            return
+        started = time.monotonic()
+        self._demo_wait_started_at = started
+        loop = QEventLoop()
+        try:
+            while self.demonstration_active() and not self.stop_requested:
+                remaining = started + self.demonstration_delay.value() / 1000.0 - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.process_training_events(force=True)
+                if not self.demonstration_active() or self.stop_requested:
+                    break
+                QTimer.singleShot(min(20, max(1, math.ceil(remaining * 1000))), loop.quit)
+                loop.exec()
+        finally:
+            self.training_demo_wait_seconds += max(0.0, time.monotonic() - started)
+            self._demo_wait_started_at = None
+            loop.deleteLater()
 
     def process_training_events(
         self,
@@ -4345,6 +4571,11 @@ class TrainingDialog(QDialog):
             records,
             start=1
         ):
+            if self._preparation_progress and record_index % 128 == 0:
+                self._preparation_progress(
+                    "training.open.progress.data",
+                    15 + int(25 * record_index / len(records)),
+                )
             if not isinstance(record, list):
                 raise ValueError(
                     self.language.text(
@@ -4453,49 +4684,92 @@ class TrainingDialog(QDialog):
 
         return warnings
 
-    def update_imbalance_warning_expansion(self, expanded):
-        """Klappt die ausführliche Liste unausgeglichener Outputs ein oder aus."""
-
-        if not hasattr(self, "imbalance_warning_details"):
-            return
-        self.imbalance_warning_details.setVisible(bool(expanded))
-        arrow = "▾" if expanded else "›"
-        self.imbalance_warning_toggle.setText(
-            f"{arrow} "
-            + self.language.text(
-                "training.imbalance_warning.summary",
-                count=self.imbalance_warning_count
-            )
-        )
-
-    def reset_plateau_detection(self):
+    def reset_plateau_detection(self, *, keep_dismissed=False):
         """Startet die rein beobachtende Plateauprüfung neu."""
 
-        self.plateau_history = []
+        self.plateau_monitor = PlateauMonitor()
         self.plateau_warning_detected = False
-        self.plateau_warning_dismissed = False
-        self.set_plateau_warning_visible(False)
+        self.plateau_warning_pending = keep_dismissed and self.plateau_warning_pending
+        self.plateau_warning_dismissed = keep_dismissed and self.plateau_warning_dismissed
+        self.plateau_warning_seen = False
+        if not keep_dismissed:
+            self.imbalance_warning_seen = False
+            self.imbalance_warning_dismissed = False
+        self.set_plateau_warning_visible(
+            self.plateau_warning_pending and not self.plateau_warning_dismissed)
 
     def set_plateau_warning_visible(self, visible):
-        """Blendet den Hinweis ein und verteilt den verfügbaren Platz neu."""
+        """Use the reserved status icon without changing the window geometry."""
 
-        visible = bool(visible)
-        if visible:
-            self.update_plateau_warning_text()
-        if self.plateau_warning_container.isHidden() == (not visible):
+        plateau_visible = bool(visible)
+        imbalance_visible = (self.imbalance_warning_present
+                             and not self.imbalance_warning_dismissed)
+        visible = plateau_visible or imbalance_visible
+        if self.plateau_warning_button.isHidden() != (not visible):
+            self.plateau_warning_button.setVisible(visible)
+            self.plateau_warning_highlight = False
+            self.style_plateau_warning_button()
+        unread = ((plateau_visible and not self.plateau_warning_seen)
+                  or (imbalance_visible and not self.imbalance_warning_seen))
+        if unread:
+            if not self.plateau_warning_timer.isActive():
+                self.plateau_warning_timer.start()
+        else:
+            if self.plateau_warning_timer.isActive():
+                self.plateau_warning_timer.stop()
+            if self.plateau_warning_highlight:
+                self.plateau_warning_highlight = False
+                self.style_plateau_warning_button()
+        if not visible:
+            self.plateau_warning_seen = False
+
+    def style_plateau_warning_button(self):
+        background = "#ffcf55" if self.plateau_warning_highlight else "#fff2be"
+        self.plateau_warning_button.setStyleSheet(
+            "QPushButton { background-color: " + background + "; color: #7a4700; "
+            "border: 1px solid #d6a53a; border-radius: 4px; font-weight: bold; padding: 0; }"
+            "QPushButton:hover { background-color: #ffe18a; }")
+
+    def pulse_plateau_warning(self):
+        if self.plateau_warning_button.isVisible():
+            self.plateau_warning_highlight = not self.plateau_warning_highlight
+            self.style_plateau_warning_button()
+
+    def show_plateau_warning(self):
+        if self.plateau_warning_button.isHidden():
             return
-        self.plateau_warning_container.setVisible(visible)
-        self.schedule_training_layout_resize()
+        parts = []
+        if self.plateau_warning_detected or self.plateau_warning_pending:
+            parts.append(self.update_plateau_warning_text())
+            self.plateau_warning_seen = True
+        if self.imbalance_warning_present and not self.imbalance_warning_dismissed:
+            parts.append(self.language.text("training.imbalance_warning.intro").strip()
+                + "\n" + "\n".join(f"• {line}" for line in self.imbalance_warning_lines)
+                + "\n\n" + self.language.text("training.imbalance_warning.advice"))
+            self.imbalance_warning_seen = True
+        if not parts:
+            parts.append(self.update_plateau_warning_text())
+            self.plateau_warning_seen = True
+        self.plateau_warning_pending = False
+        self.plateau_warning_timer.stop()
+        self.plateau_warning_highlight = False
+        self.style_plateau_warning_button()
+        self.show_training_information("training.warnings.title",
+            "training.plateau_warning.text", message_text="\n\n".join(parts),
+            allow_dismiss=True, dismiss_key="training.warnings.dismiss")
+        self.set_plateau_warning_visible(
+            self.plateau_warning_detected and not self.plateau_warning_dismissed)
 
     def update_plateau_warning_text(self):
         """Ergänzt bei passender Startkonfiguration einen konkreten Hinweis."""
 
-        message = self.language.text("training.plateau_warning.text")
-        if self.should_show_xavier_plateau_hint():
+        message = self.language.text("training.plateau_warning.text"
+            if self.plateau_warning_detected else "training.plateau_warning.recovered")
+        if self.plateau_warning_detected and self.should_show_xavier_plateau_hint():
             message += "\n\n" + self.language.text(
                 "training.plateau_warning.xavier_hint"
             )
-        self.plateau_warning_label.setText(message)
+        return message
 
     def should_show_xavier_plateau_hint(self):
         """Prüft die für den Xavier-Hinweis relevante Startkonfiguration."""
@@ -4513,6 +4787,8 @@ class TrainingDialog(QDialog):
         """Schließt den Plateauhinweis für den aktuellen Trainingslauf."""
 
         self.plateau_warning_dismissed = True
+        self.plateau_warning_pending = False
+        self.imbalance_warning_dismissed = True
         self.set_plateau_warning_visible(False)
 
     def update_plateau_detection(
@@ -4523,48 +4799,15 @@ class TrainingDialog(QDialog):
     ):
         """Zeigt einen Hinweis, wenn beide Fehlerwerte lange stagnieren."""
 
-        self.plateau_history.append(
-            (
-                int(epoch),
-                float(mean_squared_error),
-                float(maximum_absolute_error)
-            )
-        )
-        self.plateau_history = self.plateau_history[-300:]
-
-        if self.plateau_warning_dismissed:
-            self.set_plateau_warning_visible(False)
-            return
-
-        if self.plateau_warning_detected:
-            self.set_plateau_warning_visible(True)
-            return
-
-        window = 250
-        if len(self.plateau_history) < window:
-            self.set_plateau_warning_visible(False)
-            return
-
-        _, old_mean, old_maximum = self.plateau_history[-window]
-        _, current_mean, current_maximum = self.plateau_history[-1]
-
-        mean_improvement = (old_mean - current_mean) / max(abs(old_mean), 1e-12)
-        maximum_improvement = (
-            (old_maximum - current_maximum)
-            / max(abs(old_maximum), 1e-12)
-        )
-        meaningful_error_remains = (
-            current_mean > self.error_limit.value()
-        )
-        plateau_detected = (
-            meaningful_error_remains
-            and mean_improvement <= 0.02
-            and maximum_improvement <= 0.02
-        )
-
-        if plateau_detected:
-            self.plateau_warning_detected = True
-            self.set_plateau_warning_visible(True)
+        self.plateau_warning_detected = self.plateau_monitor.update(
+            int(epoch), float(mean_squared_error), float(maximum_absolute_error),
+            self.error_limit.value())
+        if (self.plateau_warning_detected and not self.plateau_warning_dismissed
+                and not self.plateau_warning_seen):
+            self.plateau_warning_pending = True
+        self.set_plateau_warning_visible(
+            (self.plateau_warning_detected or self.plateau_warning_pending)
+            and not self.plateau_warning_dismissed)
 
     def reject(self):
         """Verhindert ein unbeabsichtigtes Schließen während eines Laufes."""
@@ -4631,9 +4874,7 @@ class TrainingDialog(QDialog):
 
         # Die sichtbare Netzwerkaktualisierung darf während des Laufes
         # jederzeit ein- oder ausgeschaltet werden.
-        self.monitor_training_data.setEnabled(
-            True
-        )
+        self.monitor_training_data.setEnabled(self.training_ui_settings["show_training_monitor"])
 
         # Die Sichtbarkeit der Kurve darf auch während eines laufenden
         # Trainings geändert werden. Die Messwerte werden unabhängig vom
@@ -4646,14 +4887,6 @@ class TrainingDialog(QDialog):
             enabled
         )
 
-        self.initialize_network.setEnabled(
-            enabled
-        )
-
-        self.initialization_group.setEnabled(
-            enabled
-            and self.initialize_network.isChecked()
-        )
 
         for control in self.new_run_controls:
             control.setEnabled(
@@ -4679,6 +4912,13 @@ class TrainingDialog(QDialog):
         self.protocol_button.setEnabled(enabled)
         self.load_history_button.setEnabled(enabled)
         self.delete_run_button.setEnabled(enabled and self.current_run_id is not None)
+        parent = self.parent()
+        self.undo_continuation_button.setEnabled(
+            enabled and self.current_run_can_continue
+            and parent is not None
+            and hasattr(parent, "can_undo_training_continuation")
+            and parent.can_undo_training_continuation(
+                self.current_run_id, self.current_run_completed_epochs))
 
         self.stop_button.setEnabled(
             not enabled
@@ -4691,13 +4931,7 @@ class TrainingDialog(QDialog):
         self.continue_button.setEnabled(
             enabled and self.current_run_can_continue
         )
-        self.repeat_initialization_button.setEnabled(
-            enabled
-            and self.current_run_id is not None
-            and self.training_state_is_compatible(
-                self.current_run_initial_state
-            )
-        )
+        self.update_new_run_start_controls(enabled)
         self.suggest_parameters_button.setEnabled(enabled)
         self.sync_minimal_training_buttons()
         if self.close_button is not None:
@@ -4842,7 +5076,7 @@ class TrainingDialog(QDialog):
             self.update_epoch_time_display(time.monotonic() - epoch_started)
         return metrics
 
-    def calculate_dataset_metrics(self, update_display=True):
+    def calculate_dataset_metrics(self, update_display=True, *, progress=None):
         """
         Berechnet den mittleren quadratischen Fehler und
         den maximalen absoluten Einzelfehler über alle
@@ -4854,21 +5088,33 @@ class TrainingDialog(QDialog):
         maximum_absolute_error = 0.0
         maximum_error_details = None
 
-        for record_index, record in enumerate(self.records, start=1):
+        last_progress = time.monotonic()
+        if progress is not None:
+            progress(0, len(self.records))
+        evaluated_records = (
+            ((index, record, None) for index, record in enumerate(self.records))
+            if update_display else iter_dataset_outputs(
+                self.network, self.records, self.input_columns, self.output_columns,
+                self.language.text)
+        )
+        for record_index, record, output_values in evaluated_records:
+            record_index += 1
             if update_display:
                 self.network.reset_runtime_values()
-
-            target_values = self.apply_record(record, update_display)
-
-            self.network.forward_pass()
-            if update_display:
+                target_values = self.apply_record(record, True)
+                self.network.forward_pass()
                 self.update_external_output_values(record)
+                output_values = [mapping["neuron"].output_value for mapping in self.output_columns]
+            else:
+                target_values = {mapping["neuron"].id: TrainingDataIO.scale_value(
+                    record[mapping["column_index"]], mapping["calibration"], self.language.text)
+                    for mapping in self.output_columns}
 
-            for mapping in self.output_columns:
+            for mapping, output_value in zip(self.output_columns, output_values):
                 neuron = mapping["neuron"]
                 error_value = (
                     target_values[neuron.id]
-                    - neuron.output_value
+                    - output_value
                 )
 
                 squared_error_sum += (
@@ -4884,7 +5130,7 @@ class TrainingDialog(QDialog):
                 ):
                     raw_target = record[mapping["column_index"]]
                     raw_actual = TrainingDataIO.unscale_value(
-                        neuron.output_value,
+                        output_value,
                         mapping["calibration"],
                         self.language.text
                     )
@@ -4902,10 +5148,22 @@ class TrainingDialog(QDialog):
 
                 output_value_count += 1
 
+            if progress is not None:
+                now = time.monotonic()
+                if now - last_progress >= 0.05 or record_index == len(self.records):
+                    progress(record_index, len(self.records))
+                    last_progress = now
+
         if output_value_count == 0:
             raise ValueError(
                 self.language.text("training.validation.no_targets")
             )
+
+        if not update_display:
+            # Preserve the original final-record runtime state for callers that
+            # inspect the network after metrics, without replaying the whole set.
+            self.apply_record(self.records[-1], False)
+            self.network.forward_pass()
 
         return {
             "mean_squared_error": (
@@ -5360,10 +5618,12 @@ class TrainingDialog(QDialog):
 
         run_attributes = (
             "current_run_id",
+            "current_run_display_number",
             "current_run_timestamp",
             "current_run_completed_epochs",
             "current_run_requested_epochs",
             "current_run_elapsed_seconds",
+            "current_run_demo_wait_seconds",
             "current_run_initialized",
             "current_run_learning_rate",
             "current_run_momentum",
@@ -5377,6 +5637,8 @@ class TrainingDialog(QDialog):
             "current_run_started_with_zero_biases",
             "next_training_run_id",
             "training_elapsed_base",
+            "training_wait_base",
+            "training_demo_wait_seconds",
         )
         result_widgets = (
             "result_start_mse",
@@ -5389,6 +5651,10 @@ class TrainingDialog(QDialog):
         )
         return {
             "network": self.capture_training_state(),
+            "project_editor_state": (self.parent().capture_training_editor_state()
+                if self.parent() is not None and hasattr(self.parent(), "capture_training_editor_state") else None),
+            "project_network_state": (self.parent().capture_training_network_state()
+                if self.parent() is not None and hasattr(self.parent(), "capture_training_network_state") else None),
             "momentum": self.network.get_momentum_state(),
             "optimizer": self.network.get_optimizer_state(),
             "processed_training_records": int(
@@ -5406,9 +5672,13 @@ class TrainingDialog(QDialog):
             "error_chart_current_value": self.error_chart_current_value,
             "error_chart_error_limit": self.error_chart.error_limit,
             "maximum_error_details": deepcopy(self.maximum_error_details),
-            "plateau_history": deepcopy(self.plateau_history),
+            "plateau_monitor": deepcopy(self.plateau_monitor),
             "plateau_warning_detected": self.plateau_warning_detected,
             "plateau_warning_dismissed": self.plateau_warning_dismissed,
+            "plateau_warning_seen": self.plateau_warning_seen,
+            "plateau_warning_pending": self.plateau_warning_pending,
+            "imbalance_warning_seen": self.imbalance_warning_seen,
+            "imbalance_warning_dismissed": self.imbalance_warning_dismissed,
             "result_texts": {
                 name: getattr(self, name).text()
                 for name in result_widgets
@@ -5448,15 +5718,19 @@ class TrainingDialog(QDialog):
         self.maximum_error_details = deepcopy(
             state.get("maximum_error_details")
         )
-        self.plateau_history = deepcopy(state.get("plateau_history", []))
+        self.plateau_monitor = deepcopy(state.get("plateau_monitor", PlateauMonitor()))
         self.plateau_warning_detected = bool(
             state.get("plateau_warning_detected", False)
         )
         self.plateau_warning_dismissed = bool(
             state.get("plateau_warning_dismissed", False)
         )
+        self.plateau_warning_seen = bool(state.get("plateau_warning_seen", False))
+        self.plateau_warning_pending = bool(state.get("plateau_warning_pending", False))
+        self.imbalance_warning_seen = bool(state.get("imbalance_warning_seen", False))
+        self.imbalance_warning_dismissed = bool(state.get("imbalance_warning_dismissed", False))
         self.set_plateau_warning_visible(
-            self.plateau_warning_detected
+            (self.plateau_warning_detected or self.plateau_warning_pending)
             and not self.plateau_warning_dismissed
         )
 
@@ -5519,6 +5793,7 @@ class TrainingDialog(QDialog):
         initial_state=None,
         shuffle_seed=None,
         parent_run_id=None,
+        new_run_start_mode=None,
     ):
         """
         Führt den vollständigen Trainingslauf aus.
@@ -5593,6 +5868,11 @@ class TrainingDialog(QDialog):
             self.current_run_elapsed_seconds
             if continue_existing else 0.0
         )
+        self.training_wait_base = self.current_run_demo_wait_seconds if continue_existing else 0.0
+        self.training_demo_wait_seconds = 0.0
+        self._demo_wait_started_at = None
+        if not continue_existing:
+            self.current_run_demo_wait_seconds = 0.0
         if continue_existing:
             self.current_run_requested_epochs = max(
                 self.current_run_requested_epochs,
@@ -5617,11 +5897,13 @@ class TrainingDialog(QDialog):
             self.error_chart_current_value = None
             self.history_curve_points = []
             self.maximum_error_curve_points = []
-            self.reset_plateau_detection()
             self.update_error_chart_summary()
         else:
             self.error_chart.error_limit = self.error_limit.value()
             self.error_chart.update()
+
+        # Pauses and prior sections must not count as time without progress.
+        self.reset_plateau_detection(keep_dismissed=continue_existing)
 
         monitoring_enabled = (
             self.monitor_training_data.isChecked()
@@ -5641,7 +5923,7 @@ class TrainingDialog(QDialog):
                     ),
                 )
                 return
-            self.current_run_initialized = True
+            self.current_run_initialized = new_run_start_mode != "current"
             self.result_status.setText(
                 self.language.text("training.status.initialization_reused")
             )
@@ -5726,10 +6008,13 @@ class TrainingDialog(QDialog):
         previous_capture_details = trainer.capture_step_details
         previous_visual_updates = trainer.visual_updates_enabled
         previous_chart_interval = self.error_chart.minimum_update_interval
+        self._normal_training_chart_interval = 1.0 if fast_enabled else previous_chart_interval
         if fast_enabled:
             trainer.capture_step_details = False
             trainer.visual_updates_enabled = False
             self.error_chart.minimum_update_interval = 1.0
+        if self.demonstration_active():
+            self.error_chart.minimum_update_interval = 0.05
         last_visible_refresh = time.monotonic()
         last_characteristic_refresh = last_visible_refresh
 
@@ -5871,7 +6156,7 @@ class TrainingDialog(QDialog):
 
                 current_time = time.monotonic()
                 visible_update_due = (
-                    current_time - last_visible_refresh >= 1.0
+                    current_time - last_visible_refresh >= (0.05 if self.demonstration_active() else 1.0)
                     if fast_enabled
                     else completed_epochs % update_interval == 0
                 )
@@ -5912,6 +6197,11 @@ class TrainingDialog(QDialog):
                             last_characteristic_refresh = current_time
 
                     self.process_training_events()
+                if epoch_index + 1 < maximum_epochs:
+                    self.wait_for_demonstration()
+                if self.stop_requested:
+                    training_stopped = True
+                    break
 
             if rust_session is not None:
                 rust_session.store_optimizer_state()
@@ -5929,6 +6219,8 @@ class TrainingDialog(QDialog):
             trainer.capture_step_details = previous_capture_details
             trainer.visual_updates_enabled = previous_visual_updates
             self.error_chart.minimum_update_interval = previous_chart_interval
+            if self.demonstration_active() and self._demo_epoch_times:
+                self.set_epoch_time_text(math.fsum(self._demo_epoch_times) / len(self._demo_epoch_times))
             self.is_training = False
             self.set_training_controls_enabled(
                 True
@@ -5946,11 +6238,7 @@ class TrainingDialog(QDialog):
             )
 
             if self.training_start_time is not None:
-                elapsed_seconds = max(
-                    0.0,
-                    self.training_elapsed_base
-                    + time.monotonic() - self.training_start_time
-                )
+                elapsed_seconds = self.training_compute_elapsed()
 
             self.training_start_time = None
 
@@ -5977,6 +6265,8 @@ class TrainingDialog(QDialog):
 
         self.current_run_completed_epochs = completed_epochs
         self.current_run_elapsed_seconds = elapsed_seconds
+        self.current_run_demo_wait_seconds = self.training_wait_base + self.training_demo_wait_seconds
+        self.update_training_time_tooltip()
         self.current_run_can_continue = True
         self.current_run_stopped = training_stopped
         self.set_training_controls_enabled(True)
@@ -6060,6 +6350,7 @@ class TrainingDialog(QDialog):
                 "start_error": self.error_chart_start_value,
                 "end_error": mean_squared_error,
                 "elapsed_seconds": elapsed_seconds,
+                "demonstration_wait_seconds": self.current_run_demo_wait_seconds,
                 "initialized": self.current_run_initialized,
                 "fast_mode": not self.monitor_training_data.isChecked(),
                 "weight_initialization": str(
@@ -6092,6 +6383,9 @@ class TrainingDialog(QDialog):
                 "timestamp": self.current_run_timestamp,
                 **({"weight_trajectory": deepcopy(self.current_run_weight_trajectory)} if self.current_run_weight_trajectory is not None else {}),
                 "continue_existing": bool(continue_existing),
+                "continuation_base_epochs": base_epochs,
+                "continuation_editor_state": execution_state.get("project_editor_state"),
+                "continuation_network_state": execution_state.get("project_network_state"),
                 "parent_run_id": self.current_run_parent_id,
                 "continuable": True,
                 "initial_network_state": deepcopy(
@@ -6099,3 +6393,5 @@ class TrainingDialog(QDialog):
                 ),
             }
         )
+        # The history receives its new rollback boundary through the signal.
+        self.set_training_controls_enabled(True)

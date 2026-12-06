@@ -29,6 +29,56 @@ class LoadingDialog(QProgressDialog):
         event.ignore()
 
 
+class TrainingRunProgress:
+    """Shared busy indicator across history restoration and result rebuilding."""
+
+    def __init__(self, parent, language):
+        self.parent = parent
+        self.language = language
+        self.dialog = None
+
+    def __enter__(self):
+        existing = getattr(self.parent, "_training_run_progress", None)
+        if existing is not None:
+            return existing
+        self.dialog = LoadingDialog(self.parent)
+        self.dialog.setWindowTitle(self.language.text("history.progress.title"))
+        self.dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.dialog.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.dialog.setCancelButton(None)
+        self.dialog.setAutoClose(False)
+        self.dialog.setAutoReset(False)
+        self.dialog.setMinimumDuration(0)
+        self.dialog.setMinimumWidth(430)
+        self.dialog.setRange(0, 0)
+        self.parent._training_run_progress = self
+        self.phase("history.progress.check")
+        return self
+
+    def phase(self, key):
+        self.dialog.setRange(0, 0)
+        self.dialog.setLabelText(self.language.text(key))
+        self.dialog.show()
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+    def hide(self):
+        self.dialog.hide()
+
+    def records(self, done, total):
+        self.dialog.setRange(0, max(1, total))
+        self.dialog.setLabelText(self.language.text(
+            "training.open.progress.metrics", done=done, total=total))
+        self.dialog.setValue(done)
+        self.dialog.show()
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+    def __exit__(self, *args):
+        if self.dialog is not None:
+            self.dialog.hide()
+            self.dialog.deleteLater()
+            self.parent._training_run_progress = None
+
+
 class ProjectLoadProgress(QObject):
     def __init__(self, parent, language):
         super().__init__(parent)
@@ -51,8 +101,12 @@ class ProjectLoadProgress(QObject):
 
     def __enter__(self):
         if self.window is not None and hasattr(self.window, "view"):
+            self.window._project_load_in_progress = True
             viewport = self.window.view.viewport()
-            self.window._loading_viewport_visibility = not viewport.isHidden()
+            # A second open can begin before the previous deferred fit ran.
+            # Preserve the original visibility until a fitted view is revealed.
+            if getattr(self.window, "_loading_viewport_visibility", None) is None:
+                self.window._loading_viewport_visibility = not viewport.isHidden()
             viewport.hide()
         self.phase("project.loading.read")
         self.dialog.show()
@@ -62,16 +116,15 @@ class ProjectLoadProgress(QObject):
 
     def __exit__(self, *args):
         self.restore_weight_labels()
-        if self.window is not None and hasattr(self.window, "view"):
-            if self.loaded and not args[0]:
-                # Finish queued centering/layout before revealing the fitted scene.
-                if self.window.isVisible():
-                    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-                    self.window.fit_loaded_project(self.window.current_project_path)
-            else:
-                self.window.restore_loading_viewport()
         self.dialog.hide()
         self.dialog.deleteLater()
+        if self.window is not None and hasattr(self.window, "view"):
+            self.window._project_load_in_progress = False
+            if self.loaded and not args[0]:
+                # Keep the unfitted scene hidden while the final layout settles.
+                self.window.schedule_loaded_project_fit()
+            else:
+                self.window.restore_loading_viewport()
 
     def restore_weight_labels(self):
         if self.saved_weight_labels is not None:

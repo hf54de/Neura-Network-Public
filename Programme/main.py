@@ -100,6 +100,8 @@ def center_splash_on_saved_window(app, splash):
 
 
 app = QApplication(sys.argv)
+from boundedtooltips import install_tooltip_bounds
+install_tooltip_bounds(app)
 app.setApplicationName(APP_NAME)
 app.setApplicationDisplayName(APP_NAME)
 

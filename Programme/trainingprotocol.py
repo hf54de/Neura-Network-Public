@@ -10,6 +10,7 @@ from pathlib import Path
 from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QPlainTextEdit, QDialogButtonBox, QMessageBox
 from trainingvalidity import digest
+from protocolchanges import TARGET_FIELDS, valid_target_change, target_event_presentation
 
 
 def write_text_atomic(path, text):
@@ -127,8 +128,10 @@ class TrainingProtocol:
         block["rows"] = self.rows(lines)
         if flush:self.flush()
 
-    def run_event(self, run_id, kind, title, lines=(), parameters=None, result=None):
+    def run_event(self, run_id, kind, title, lines=(), parameters=None, result=None, target_change=None):
         from copy import deepcopy
+        if target_change is not None and not valid_target_change(target_change):
+            raise ValueError(self.language.text("protocol.table.invalid"))
         block = next((b for b in self.blocks if b.get("run_id")==run_id),None)
         if block is None:
             block = self.new_block(self.language.text("history.chart.run",run=run_id),run_id)
@@ -137,6 +140,8 @@ class TrainingProtocol:
             block["rows"] = self.rows(lines)
         event = {"time":self.stamp(),"kind":kind,"title":title,
                  "rows":self.rows(lines) if parameters is None else []}
+        if target_change is not None:
+            event["target_change"] = deepcopy(target_change)
         if kind not in ("started","resumed","result"):
             block["events"].append(event)
         if kind=="deleted":block["deleted"]=True
@@ -186,7 +191,8 @@ class TrainingProtocol:
                     block["rows"].append([self.language.text("protocol.rebuild.requested"),str(run["requested_epochs"])])
                 result={"status":str(run.get("status_text") or self.language.text("protocol.rebuild.unknown"))}
                 for source,target in (("completed_epochs","epochs"),("elapsed_seconds","elapsed_seconds"),
-                                      ("end_error","mse"),("maximum_absolute_error","maximum_error")):
+                                      ("end_error","mse"),("maximum_absolute_error","maximum_error"),
+                                      ("demonstration_wait_seconds","demonstration_wait_seconds")):
                     if source in run:result[target]=run[source]
                 block["result"]=result
                 existing.add(run_id);count+=1
@@ -197,19 +203,27 @@ class TrainingProtocol:
         return count
 
     def delete_block(self, block_id):
+        return self.delete_blocks([block_id])
+
+    def delete_blocks(self, block_ids):
+        """Remove a selected batch with one atomic write and a shared rollback."""
         from copy import deepcopy
         self.ensure_loaded()
+        ids=set(block_ids)
+        removed=sum(b['id'] in ids for b in self.blocks)
+        if not removed:return 0
         old=self.document
         old_dirty=self.dirty
         candidate=deepcopy(old)
-        candidate["blocks"]=[b for b in candidate["blocks"] if b["id"]!=block_id]
+        candidate["blocks"]=[b for b in candidate["blocks"] if b["id"] not in ids]
         self.document=candidate
         self.dirty=True
         try:self.flush()
-        except (OSError,ValueError):
+        except (OSError,ValueError,TypeError):
             self.document=old
             self.dirty=old_dirty
             raise
+        return removed
 
     def format_value(self, value):
         if value is None:
@@ -326,22 +340,18 @@ class TrainingProtocolMixin:
         block = next((b for b in journal.blocks if b.get("run_id")==run_id),None)
         if block is None or not block.get("parameters") or block.get("deleted"):
             return
-        keys = ("training_target_mode","training_section_epochs","maximum_epochs","error_limit")
+        keys = TARGET_FIELDS
         previous = block.get("target_state",block["parameters"])
         current = {key:self.training_settings.get(key) for key in keys}
-        changes = []
-        t=self.language.text
-        for key in keys:
-            if previous.get(key) == current[key]:continue
-            def display(value, state):
-                if key == "training_target_mode":
-                    return t("training.view.target_"+str(value),epochs=state.get("training_section_epochs"))
-                return journal.format_value(value)
-            changes.append(t("protocol.param."+key)+": "+display(previous.get(key),previous)
-                           +" \u2192 "+display(current[key],current))
-        if changes:
+        change = {"before": {key: previous.get(key) for key in keys}, "after": current}
+        if any(change["before"][key] != current[key] for key in keys):
+            if not valid_target_change(change):
+                raise ValueError(self.language.text("protocol.table.invalid"))
+            event = {"kind": "target", "target_change": change}
+            title, rows = target_event_presentation(event, self.language)
             block["target_state"]=current
-            journal.run_event(run_id,"target",t("protocol.table.target_changed"),changes)
+            journal.run_event(run_id, "target", title,
+                [label + ": " + value for label, value in rows], target_change=change)
 
     def protocol_add(self, title, lines, highlighted=False):
         if getattr(self, "training_protocol", None) is None:
@@ -397,6 +407,7 @@ class TrainingProtocolMixin:
                         t("protocol.result_maximum") + ": " + fmt(entry["maximum_absolute_error"])]
         try:
             result = {"status":status,"epochs":epochs,"elapsed_seconds":elapsed,
+                      "demonstration_wait_seconds": float(entry.get("demonstration_wait_seconds", 0.0)),
                       "mse":float(entry["end_error"]),"maximum_error":float(entry["maximum_absolute_error"])}
             journal.run_event(entry["run_id"],"result",status,result_lines,result=result)
         except (OSError,UnicodeError,ValueError) as error:self.protocol_error(error)

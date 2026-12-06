@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 import math
+from trainingrunnumbers import run_number as visible_run_number, number_for_id, chronological_runs
+from traininginitialization import same_initialization
 from math import log10
 from pathlib import Path
 import re
@@ -63,6 +65,7 @@ from PySide6.QtWidgets import (
 )
 
 from buildfeatures import author_html_export
+from analysisforward import AnalysisForward, iter_dataset_outputs, characteristic_points
 from docxreport import DocxReport
 from language import LanguageManager
 from network import estimate_training_operations
@@ -72,8 +75,7 @@ from reportdescription import report_description_parts
 from trainingdataio import TrainingDataIO
 from weighttrajectory import WeightTrajectoryPlot
 from analysisplot import CharacteristicPlot, FeatureImportancePlot, SollIstPlot
-from graphicalexperimentdialog import (show_yellow_information_dialog,
-    GraphicalExperimentDialog, calculate_forward_snapshot)
+from graphicalexperimentdialog import show_yellow_information_dialog
 
 
 @dataclass(frozen=True)
@@ -271,6 +273,7 @@ class ResultAnalysisDialog(QDialog):
         self.characteristic_record_index = 0
         self.characteristic_plot_key = None
         self.characteristic_curve_key = None
+        self.characteristic_evaluator = None
         self.characteristic_marker_timer = QTimer(self)
         self.characteristic_marker_timer.setSingleShot(True)
         self.characteristic_marker_timer.setInterval(16)
@@ -641,7 +644,7 @@ class ResultAnalysisDialog(QDialog):
             plot.chart_colors_enabled = True
             plot.interactive = True
             plot.set_trajectory(trajectory, self.t(
-                "trajectory.run", run=run["run_id"],
+                "trajectory.run", run=visible_run_number(run),
                 solver=self.t("adam.solver." + run.get("solver", "sgd")),
             ))
             trajectory_layout.addWidget(plot)
@@ -936,15 +939,6 @@ class ResultAnalysisDialog(QDialog):
             neuron.external_output_unit = ""
 
     def calculate(self, source):
-        snapshots = {
-            neuron: self.neuron_runtime_snapshot(neuron)
-            for neuron in self.network.get_neurons()
-        }
-        trainer = getattr(self.network, "trainer", None)
-        previous_visual_updates = (
-            getattr(trainer, "visual_updates_enabled", True)
-            if trainer is not None else None
-        )
         rows = []
         internal_squared_sum = 0.0
         internal_absolute_sum = 0.0
@@ -963,19 +957,11 @@ class ResultAnalysisDialog(QDialog):
             record_count,
             "analysis.progress.records",
         )
-        if trainer is not None:
-            trainer.visual_updates_enabled = False
-
         try:
-            for record_number, record in enumerate(source["records"], start=1):
-                self.reset_runtime_values_silently()
+            for record_index, record, output_values in iter_dataset_outputs(
+                    self.network, source["records"], source["inputs"], source["outputs"], self.t):
+                record_number = record_index + 1
                 targets = {}
-                for mapping in source["inputs"]:
-                    mapping["neuron"].input_value = TrainingDataIO.scale_value(
-                        record[mapping["column_index"]],
-                        mapping["calibration"],
-                        translator=self.t,
-                    )
                 for mapping in source["outputs"]:
                     targets[mapping["neuron"].id] = TrainingDataIO.scale_value(
                         record[mapping["column_index"]],
@@ -983,19 +969,17 @@ class ResultAnalysisDialog(QDialog):
                         translator=self.t,
                     )
 
-                self.network.forward_pass()
-
-                for mapping in source["outputs"]:
+                for mapping, output_value in zip(source["outputs"], output_values):
                     neuron = mapping["neuron"]
                     raw_target = record[mapping["column_index"]]
                     raw_actual = TrainingDataIO.unscale_value(
-                        neuron.output_value,
+                        output_value,
                         mapping["calibration"],
                         translator=self.t,
                     )
                     raw_error = raw_target - raw_actual
                     raw_absolute = abs(raw_error)
-                    internal_error = targets[neuron.id] - neuron.output_value
+                    internal_error = targets[neuron.id] - output_value
                     internal_absolute = abs(internal_error)
                     calibration_mode = mapping["calibration"].get("mode", "none")
                     internal_range = {
@@ -1045,13 +1029,6 @@ class ResultAnalysisDialog(QDialog):
                     })
                 self.update_analysis_progress(record_number)
         finally:
-            for neuron, values in snapshots.items():
-                for name, value in values.items():
-                    setattr(neuron, name, value)
-            if trainer is not None:
-                trainer.visual_updates_enabled = previous_visual_updates
-            for neuron in snapshots:
-                neuron.update()
             self.finish_analysis_progress()
 
         count = len(rows)
@@ -1364,30 +1341,32 @@ class ResultAnalysisDialog(QDialog):
         self.characteristic_other_area.setVisible(bool(other) and self.characteristic_other_button.isChecked())
 
     def evaluate_characteristic(self, source, output_mapping, values):
+        if hasattr(self.network, "get_topological_order"):
+            selected_id = source["inputs"][0]["neuron"].id
+            return characteristic_points(
+                self.network, source["inputs"], output_mapping, selected_id,
+                [values[selected_id]], values, self.t,
+                evaluator=getattr(self, "characteristic_evaluator", None))[0][1]
         inputs = {m["neuron"].id: TrainingDataIO.scale_value(values[m["neuron"].id],
                   m["calibration"], translator=self.t) for m in source["inputs"]}
-        if self.characteristic_specification is not None:
-            _, outputs = calculate_forward_snapshot(self.characteristic_specification, inputs)
-            internal = outputs[output_mapping["neuron"].id]
-        else:
-            # Also support the small network adapters used by analysis integrations.
-            snapshots = {n: self.neuron_runtime_snapshot(n) for n in self.network.get_neurons()}
-            trainer = getattr(self.network, "trainer", None)
-            visual = getattr(trainer, "visual_updates_enabled", True)
-            try:
-                if trainer is not None:
-                    trainer.visual_updates_enabled = False
-                self.network.reset_runtime_values()
-                for m in source["inputs"]:
-                    m["neuron"].input_value = inputs[m["neuron"].id]
-                self.network.forward_pass()
-                internal = output_mapping["neuron"].output_value
-            finally:
-                for n, snapshot in snapshots.items():
-                    for name, value in snapshot.items():
-                        setattr(n, name, value)
-                if trainer is not None:
-                    trainer.visual_updates_enabled = visual
+        # Retain support for small adapters without a native network description.
+        snapshots = {n: self.neuron_runtime_snapshot(n) for n in self.network.get_neurons()}
+        trainer = getattr(self.network, "trainer", None)
+        visual = getattr(trainer, "visual_updates_enabled", True)
+        try:
+            if trainer is not None:
+                trainer.visual_updates_enabled = False
+            self.network.reset_runtime_values()
+            for m in source["inputs"]:
+                m["neuron"].input_value = inputs[m["neuron"].id]
+            self.network.forward_pass()
+            internal = output_mapping["neuron"].output_value
+        finally:
+            for n, snapshot in snapshots.items():
+                for name, value in snapshot.items():
+                    setattr(n, name, value)
+            if trainer is not None:
+                trainer.visual_updates_enabled = visual
         return TrainingDataIO.unscale_value(internal, output_mapping["calibration"], translator=self.t)
 
     def characteristic_display_value(self, value):
@@ -1509,16 +1488,22 @@ class ResultAnalysisDialog(QDialog):
                      for m in source["inputs"] if m is not selected))
         try:
             if key != self.characteristic_curve_key:
-                self.characteristic_specification = (
-                    GraphicalExperimentDialog.create_forward_specification(self)
-                    if hasattr(self.network, "prepared_training_order") else None)
+                self.characteristic_evaluator = (
+                    AnalysisForward(self.network, [m["neuron"].id for m in source["inputs"]],
+                                    [output["neuron"].id])
+                    if hasattr(self.network, "get_topological_order") else None)
                 values = dict(self.characteristic_values)
-                points = []
                 sample_count = 2 if selected.get("data_type") == "binary" else 201
-                for index in range(sample_count):
-                    x = low + (high-low)*index/(sample_count-1)
-                    values[selected["neuron"].id] = x
-                    points.append((x, self.evaluate_characteristic(source, output, values)))
+                xs = [low + (high-low)*index/(sample_count-1) for index in range(sample_count)]
+                if self.characteristic_evaluator is not None:
+                    points = characteristic_points(
+                        self.network, source["inputs"], output, selected["neuron"].id,
+                        xs, values, self.t, evaluator=self.characteristic_evaluator)
+                else:
+                    points = []
+                    for x in xs:
+                        values[selected["neuron"].id] = x
+                        points.append((x, self.evaluate_characteristic(source, output, values)))
                 self.characteristic_cached_points = points
                 self.characteristic_curve_key = key
             plot_key = (key, self.characteristic_show_points.isChecked())
@@ -1611,30 +1596,36 @@ class ResultAnalysisDialog(QDialog):
 
     def calculate_all_sensitivities(self, source):
         """Schätzt den mittleren lokalen Einfluss jedes Inputs per Vorwärtslauf."""
-        snapshots = {
-            neuron: self.neuron_runtime_snapshot(neuron)
-            for neuron in self.network.get_neurons()
-        }
-        trainer = getattr(self.network, "trainer", None)
-        previous_visual_updates = (
-            getattr(trainer, "visual_updates_enabled", True)
-            if trainer is not None else None
-        )
-        outputs = source['outputs']
+        inputs, outputs, records = source['inputs'], source['outputs'], source['records']
+        evaluator = AnalysisForward(self.network, [m['neuron'].id for m in inputs],
+                                    [m['neuron'].id for m in outputs])
         effects = {int(m['neuron'].id): [] for m in outputs}
-        total_steps = len(source["inputs"]) * len(source["records"])
+        total_steps = (len(inputs) + 1) * len(records)
         completed_steps = 0
         self.begin_analysis_progress(
             total_steps,
             "analysis.progress.sensitivity",
         )
-        if trainer is not None:
-            trainer.visual_updates_enabled = False
         try:
-            for input_mapping in source["inputs"]:
+            # Scale once, evaluate the unchanged network once per record, and keep
+            # all evaluation state detached from the editor and optimizer.
+            scaled = []
+            for record in records:
+                scaled.append([TrainingDataIO.scale_value(
+                    float(record[m['column_index']]), m['calibration'], translator=self.t)
+                    for m in inputs])
+            batch_size = 128 if evaluator.native else 8
+            baseline = []
+            for start in range(0, len(records), batch_size):
+                batch = evaluator.evaluate(scaled[start:start + batch_size])
+                baseline.extend([[TrainingDataIO.unscale_value(value, m['calibration'], translator=self.t)
+                                  for value, m in zip(row, outputs)] for row in batch])
+                completed_steps += len(batch)
+                self.update_analysis_progress(completed_steps, force=True)
+            for input_index, input_mapping in enumerate(inputs):
                 values = [
                     float(record[input_mapping["column_index"]])
-                    for record in source["records"]
+                    for record in records
                 ]
                 observed_range = max(values) - min(values) if values else 0.0
                 calibration = TrainingDataIO.normalize_calibration(
@@ -1645,44 +1636,24 @@ class ResultAnalysisDialog(QDialog):
                 )
                 step = max(observed_range, configured_range, 1.0) * 0.01
                 total_effect = {int(m['neuron'].id): 0.0 for m in outputs}
-                for record in source["records"]:
-                    self.reset_runtime_values_silently()
-                    for current in source["inputs"]:
-                        raw_value = float(record[current["column_index"]])
-                        current["neuron"].input_value = TrainingDataIO.scale_value(
-                            raw_value, current["calibration"], translator=self.t
-                        )
-                    self.network.forward_pass()
-                    baseline = {int(m['neuron'].id): TrainingDataIO.unscale_value(
-                        m['neuron'].output_value, m['calibration'], translator=self.t)
-                        for m in outputs}
-                    raw_value = float(record[input_mapping["column_index"]])
-                    if input_mapping.get("data_type") == "binary":
-                        changed_value = 0.0 if raw_value > 0.5 else 1.0
-                    else:
-                        changed_value = raw_value + step
-                    input_mapping["neuron"].input_value = TrainingDataIO.scale_value(
-                        changed_value,
-                        input_mapping["calibration"],
-                        translator=self.t,
-                    )
-                    self.network.forward_pass()
-                    for m in outputs:
-                        neuron_id = int(m['neuron'].id)
-                        changed = TrainingDataIO.unscale_value(m['neuron'].output_value, m['calibration'], translator=self.t)
-                        total_effect[neuron_id] += abs(changed - baseline[neuron_id])
-                    completed_steps += 1
-                    self.update_analysis_progress(completed_steps)
+                for start in range(0, len(records), batch_size):
+                    batch = [row.copy() for row in scaled[start:start + batch_size]]
+                    for offset, row in enumerate(batch):
+                        raw_value = float(records[start + offset][input_mapping['column_index']])
+                        changed_value = ((0.0 if raw_value > 0.5 else 1.0)
+                                         if input_mapping.get('data_type') == 'binary' else raw_value + step)
+                        row[input_index] = TrainingDataIO.scale_value(
+                            changed_value, input_mapping['calibration'], translator=self.t)
+                    changed_rows = evaluator.evaluate(batch)
+                    for offset, row in enumerate(changed_rows):
+                        for output_index, m in enumerate(outputs):
+                            changed = TrainingDataIO.unscale_value(row[output_index], m['calibration'], translator=self.t)
+                            total_effect[int(m['neuron'].id)] += abs(changed - baseline[start + offset][output_index])
+                    completed_steps += len(batch)
+                    self.update_analysis_progress(completed_steps, force=True)
                 for neuron_id in effects:
                     effects[neuron_id].append((input_mapping['column_name'], total_effect[neuron_id] / max(1, len(source['records']))))
         finally:
-            for neuron, values in snapshots.items():
-                for name, value in values.items():
-                    setattr(neuron, name, value)
-            if trainer is not None:
-                trainer.visual_updates_enabled = previous_visual_updates
-            for neuron in snapshots:
-                neuron.update()
             self.finish_analysis_progress()
         normalized = {}
         for neuron_id, values in effects.items():
@@ -1888,6 +1859,14 @@ class ResultAnalysisDialog(QDialog):
         )
 
     def populate_records_table(self):
+        previous_updates = self.records_table.updatesEnabled()
+        self.records_table.setUpdatesEnabled(False)
+        try:
+            self._populate_records_table()
+        finally:
+            self.records_table.setUpdatesEnabled(previous_updates)
+
+    def _populate_records_table(self):
         source = self.current_source()
         result = self.current_result
         if not source or not result:
@@ -2825,7 +2804,7 @@ class ResultAnalysisDialog(QDialog):
                     font.setPixelSize(16)
                     plot.setFont(font)
                 plot.resize(*(570, 350) if pair_trajectory else (850, 450))
-                plot.set_trajectory(trajectory, self.t("analysis.report.run", run=run["run_id"]))
+                plot.set_trajectory(trajectory, self.t("analysis.report.run", run=visible_run_number(run)))
                 yield ReportFigure("weight_trajectory", title, plot.grab().toImage())
             finally:
                 plot.deleteLater()
@@ -2933,7 +2912,7 @@ class ResultAnalysisDialog(QDialog):
             logarithmic = self.report_curve_is_logarithmic(curve)
             scale = self.t("analysis.report.scale_logarithmic" if logarithmic else "analysis.report.scale_linear")
             caption = " · ".join((
-                self.t("analysis.report.run", run=run.get("run_id", "–")),
+                self.t("analysis.report.run", run=visible_run_number(run)),
                 self.report_datetime(run.get("timestamp")),
                 self.t("analysis.report.epoch_count", epochs=self.report_integer(run.get("completed_epochs"))),
                 scale,
@@ -3058,7 +3037,9 @@ class ResultAnalysisDialog(QDialog):
     def report_initialization_lines(self, run, training_history):
         parent_run_id = run.get("parent_run_id")
         if parent_run_id is not None:
-            return [self.t("history.initialization.changed_parameters", run=parent_run_id)]
+            if not any(entry.get("run_id") == parent_run_id for entry in training_history):
+                return [self.t("history.initialization.deleted_parent")]
+            return [self.t("history.initialization.changed_parameters", run=number_for_id(training_history, parent_run_id))]
 
         lines = []
         start_state = run.get("initial_network_state")
@@ -3066,8 +3047,8 @@ class ResultAnalysisDialog(QDialog):
         if start_state and isinstance(run_id, int):
             for entry in training_history:
                 source_id = entry.get("run_id")
-                if isinstance(source_id, int) and source_id < run_id and entry.get("initial_network_state") == start_state:
-                    lines.append(self.t("history.initialization.repeated", run=source_id))
+                if isinstance(source_id, int) and source_id < run_id and same_initialization(entry, run):
+                    lines.append(self.t("history.initialization.repeated", run=visible_run_number(entry)))
                     run = entry
                     break
 
@@ -3094,8 +3075,8 @@ class ResultAnalysisDialog(QDialog):
 
     def report_history_rows(self, training_history, active_run_id):
         history_rows = [[self.t(key).rstrip(":") for key, _ in self.REPORT_HISTORY_COLUMNS]]
-        for entry in reversed(training_history):
-            run_number = str(entry.get("run_id", "–"))
+        for entry in reversed(chronological_runs(training_history)):
+            run_number = str(visible_run_number(entry))
             if entry.get("run_id") == active_run_id:
                 run_number += f" – {self.t('history.active')}"
             history_rows.append([
@@ -3267,7 +3248,7 @@ class ResultAnalysisDialog(QDialog):
         if run:
             html.append(
                 f"<tr><td>{escape(self.t('analysis.report.active_run'))}</td>"
-                f"<td>{escape(self.t('analysis.report.run', run=run.get('run_id', '–')))}</td></tr>"
+                f"<td>{escape(self.t('analysis.report.run', run=visible_run_number(run)))}</td></tr>"
             )
         html.append("</table></div>" if inline_images else "</table>")
         description = str(context.get("project_description") or "").strip()
@@ -3647,7 +3628,7 @@ class ResultAnalysisDialog(QDialog):
         if run:
             header_rows.append([
                 self.t("analysis.report.active_run"),
-                self.t("analysis.report.run", run=run.get("run_id", "–")),
+                self.t("analysis.report.run", run=visible_run_number(run)),
             ])
         report.table(header_rows, widths=[2, 5], keep_together=True, shaded=True)
         description = str(context.get("project_description") or "").strip()

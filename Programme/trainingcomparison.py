@@ -6,6 +6,7 @@
 # Licensed under the GNU General Public License v3.0
 # -------------------------------------------------------------------------------------------------
 import math
+from trainingrunnumbers import run_number
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
@@ -136,7 +137,7 @@ class TrainingComparisonPopup(QFrame):
                     error_text = f"{error:.4g}"
                     if german:
                         error_text = error_text.replace(".", ",")
-                for column, value in enumerate((str(run_id), date, epochs, error_text), start=1):
+                for column, value in enumerate((str(run_number(run)), date, epochs, error_text), start=1):
                     item = QTableWidgetItem(value)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
                     if column == 1:

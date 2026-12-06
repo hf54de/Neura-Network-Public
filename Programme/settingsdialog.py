@@ -90,6 +90,7 @@ class SettingsDialog(QDialog):
     preview_changed = Signal(object, object)
 
     DISPLAY_FIELDS = (
+        ("compact_network", "settings.display.compact_network"),
         ("show_weights", "settings.display.show_weights"),
         ("show_neuron_values", "settings.display.show_neuron_values"),
         (
@@ -135,7 +136,8 @@ class SettingsDialog(QDialog):
         "toolbar",
         "editor",
         "language",
-        "experimental"
+        "experimental",
+        "training"
     )
 
     def __init__(
@@ -146,12 +148,15 @@ class SettingsDialog(QDialog):
         ui_defaults,
         language_manager,
         initial_page="display",
-        parent=None
+        parent=None,
+        *,
+        individual_connections_limit=None,
     ):
         super().__init__(parent)
 
         self.loading = True
         self.base_project_settings = dict(project_settings)
+        self.individual_connections_limit = individual_connections_limit
         self.project_defaults = dict(project_defaults)
         self.base_ui_settings = dict(ui_settings)
         self.ui_defaults = dict(ui_defaults)
@@ -189,7 +194,8 @@ class SettingsDialog(QDialog):
                 ),
                 self.language_manager.text(
                     "settings.category.experimental"
-                )
+                ),
+                self.language_manager.text("settings.category.training")
             ]
         )
         content_layout.addWidget(self.category_list)
@@ -206,6 +212,7 @@ class SettingsDialog(QDialog):
         self.create_editor_page(ui_settings)
         self.create_language_page(ui_settings)
         self.create_experimental_page(ui_settings)
+        self.create_training_page(ui_settings)
         self.button_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel
@@ -291,7 +298,7 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, self.profile_text("Profil konnte nicht geladen werden", "Could not load profile"), str(error))
             return
         self.loading = True
-        mode = "hidden" if not data["display"]["show_connections"] else ("bundled" if data["display"].get("bundle_connections") else "all")
+        mode = self.connection_mode_for_settings(data["display"])
         self.connection_mode.setCurrentIndex(self.connection_mode.findData(mode))
         for key, checkbox in self.display_checks.items():
             checkbox.setChecked(data["display"][key])
@@ -356,6 +363,13 @@ class SettingsDialog(QDialog):
         layout.addWidget(scope)
         return page, layout
 
+    def connection_mode_for_settings(self, settings):
+        if not settings["show_connections"]:
+            return "hidden"
+        if settings.get("bundle_connections") or self.individual_connections_limit is not None:
+            return "bundled"
+        return "all"
+
     def create_display_page(self, settings, ui_settings):
         page, layout = self.create_page(
             self.language_manager.text("settings.display.title"),
@@ -371,11 +385,23 @@ class SettingsDialog(QDialog):
         self.connection_mode = QComboBox()
         for mode in ("all", "hidden", "bundled"):
             self.connection_mode.addItem(self.language_manager.text("settings.connections."+mode),mode)
-        mode = "hidden" if not settings["show_connections"] else ("bundled" if settings.get("bundle_connections") else "all")
+        mode = self.connection_mode_for_settings(settings)
         self.connection_mode.setCurrentIndex(self.connection_mode.findData(mode))
         self.connection_mode.currentIndexChanged.connect(self.emit_preview)
         connection_row.addWidget(self.connection_mode,1)
         group_layout.addLayout(connection_row)
+        if self.individual_connections_limit is not None:
+            index = self.connection_mode.findData("all")
+            self.connection_mode.model().item(index).setEnabled(False)
+            notice = self.language_manager.text(
+                "settings.connections.large_network",
+                limit=self.individual_connections_limit,
+            )
+            self.connection_mode.setItemData(index, notice, Qt.ItemDataRole.ToolTipRole)
+            self.connection_mode.setToolTip(notice)
+            notice_label = QLabel(notice)
+            notice_label.setWordWrap(True)
+            group_layout.addWidget(notice_label)
         for key, text_key in self.DISPLAY_FIELDS:
             checkbox = QCheckBox(
                 self.language_manager.text(text_key)
@@ -386,9 +412,18 @@ class SettingsDialog(QDialog):
             group_layout.addWidget(checkbox)
 
         def update_connection_controls():
-            individual = self.connection_mode.currentData() == "all"
+            compact = self.display_checks["compact_network"].isChecked()
+            individual = self.connection_mode.currentData() == "all" and not compact
             for key in ("show_weights", "visualize_weights"):
                 self.display_checks[key].setEnabled(individual)
+            self.connection_mode.setToolTip(
+                self.language_manager.text("settings.connections.compact_network") if compact else
+                self.language_manager.text("settings.connections.large_network", limit=self.individual_connections_limit)
+                if self.individual_connections_limit is not None else ""
+            )
+        self.display_checks["compact_network"].setToolTip(
+            self.language_manager.text("settings.connections.compact_network"))
+        self.display_checks["compact_network"].toggled.connect(update_connection_controls)
         self.connection_mode.currentIndexChanged.connect(update_connection_controls)
         update_connection_controls()
         layout.addWidget(group)
@@ -780,6 +815,23 @@ class SettingsDialog(QDialog):
         layout.addStretch()
         self.pages.addWidget(page)
 
+    def create_training_page(self, settings):
+        page, layout = self.create_page(
+            self.language_manager.text("settings.category.training"),
+            self.language_manager.text("settings.training.scope"))
+        group = QGroupBox(self.language_manager.text("settings.training.options"))
+        options = QVBoxLayout(group)
+        for key in ("show_training_monitor", "show_training_demonstration"):
+            checkbox = QCheckBox(self.language_manager.text("settings.training." + key))
+            checkbox.setToolTip(self.language_manager.text("settings.training." + key + ".hint"))
+            checkbox.setChecked(settings.get(key, False))
+            checkbox.toggled.connect(self.emit_preview)
+            setattr(self, key, checkbox)
+            options.addWidget(checkbox)
+        layout.addWidget(group)
+        layout.addStretch()
+        self.pages.addWidget(page)
+
     def project_settings(self):
         settings = dict(self.base_project_settings)
         settings["binary_uncertainty"] = {"lower": self.uncertainty_lower.value(), "upper": self.uncertainty_upper.value()}
@@ -825,6 +877,8 @@ class SettingsDialog(QDialog):
                     self.show_project_assistant.isChecked()
                 ),
                 "show_sps_export": self.show_sps_export.isChecked(),
+                "show_training_monitor": self.show_training_monitor.isChecked(),
+                "show_training_demonstration": self.show_training_demonstration.isChecked(),
                 "export_window_compact": self.export_window_compact.isChecked(),
                 "editor_scene_margin": self.editor_scene_margin.value(),
                 "editor_zoom_step_percent": self.editor_zoom_step.value(),
@@ -854,7 +908,7 @@ class SettingsDialog(QDialog):
         self.loading = True
 
         if page_index == 0:
-            mode = "hidden" if not self.project_defaults["show_connections"] else ("bundled" if self.project_defaults.get("bundle_connections") else "all")
+            mode = self.connection_mode_for_settings(self.project_defaults)
             self.connection_mode.setCurrentIndex(self.connection_mode.findData(mode))
             for key, checkbox in self.display_checks.items():
                 checkbox.setChecked(bool(self.project_defaults[key]))
@@ -929,6 +983,10 @@ class SettingsDialog(QDialog):
             self.export_window_compact.setChecked(self.ui_defaults["export_window_compact"])
             self.uncertainty_lower.setValue(0.3)
             self.uncertainty_upper.setValue(0.7)
+
+        elif page_index == 6:
+            for key in ("show_training_monitor", "show_training_demonstration"):
+                getattr(self, key).setChecked(self.ui_defaults[key])
 
         self.loading = False
         self.emit_preview()

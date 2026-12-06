@@ -89,6 +89,7 @@ class Neuron(QGraphicsObject):
         self.incoming_connections = []
         self.outgoing_connections = []
 
+        self.compact_view = False
         self.width = 190.0
         self.height = 185.0
         self.corner_radius = 10.0
@@ -161,6 +162,62 @@ class Neuron(QGraphicsObject):
         )
 
         self.setAcceptHoverEvents(True)
+
+    def project_position(self):
+        layout = getattr(self.scene(), "compact_layout", None)
+        return layout.project_position(self) if layout is not None else QPointF(self.pos())
+
+    def set_compact_view(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self.compact_view:
+            return
+        self.prepareGeometryChange()
+        self.compact_view = enabled
+        self.width = 42.0 if enabled else 190.0
+        self.height = 42.0 if enabled else 185.0
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, not enabled)
+        if not enabled:
+            self.setToolTip("")
+        self.update_connections()
+        self.update()
+
+    def paint_compact(self, painter):
+        base = self.get_header_brush().color()
+        fill = QColor("#ffffff")
+        border = QPen(self.selected_border_pen if self.isSelected() else self.normal_border_pen)
+        border.setCosmetic(True)
+        painter.setPen(border)
+        painter.setBrush(QBrush(fill))
+        painter.drawRoundedRect(self.get_body_rect(), 4, 4)
+        painter.fillRect(QRectF(4, 2, self.width - 8, 4), QBrush(base))
+        if self.name_visible:
+            label = f"N{self.id}"
+            if self.neuron_type == NeuronType.OUTPUT:
+                label = self.name.removeprefix("Ziffer_")
+            font = QFont()
+            font.setPointSize(8)
+            painter.setFont(font)
+            painter.setPen(QColor("#172b45"))
+            label = painter.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, int(self.width - 4))
+            painter.drawText(self.get_body_rect().adjusted(2, 5, -2, -2), Qt.AlignmentFlag.AlignCenter, label)
+        if self.ports_visible:
+            painter.setPen(Qt.PenStyle.NoPen)
+            if self.neuron_type != NeuronType.INPUT:
+                painter.setBrush(self.input_port_brush)
+                painter.drawEllipse(self.get_input_port_local_position(), 2, 2)
+            if self.neuron_type != NeuronType.OUTPUT:
+                painter.setBrush(self.output_port_brush)
+                painter.drawEllipse(self.get_output_port_local_position(), 2, 2)
+
+    def hoverEnterEvent(self, event):
+        if self.compact_view:
+            self.setToolTip(self.text(
+                "network.compact.neuron_info",
+                "{name} (N{id})\n{activation}\nBias: {bias}\nOutput: {value}",
+                name=self.name, id=self.id, activation=self.activation_function,
+                bias=self.preview_number(self.bias), value=self.preview_number(self.output_value),
+            ))
+        super().hoverEnterEvent(event)
 
     def set_values_visible(self, visible):
         self.values_visible = bool(visible)
@@ -585,7 +642,7 @@ class Neuron(QGraphicsObject):
             margin
         )
 
-        if self.io_fields_visible:
+        if self.io_fields_visible and not self.compact_view:
             extension = (
                 self.external_field_width
                 + self.external_field_gap
@@ -713,6 +770,10 @@ class Neuron(QGraphicsObject):
         Zeichnet das Neuron einschließlich
         Konfiguration und Laufzeitwerten.
         """
+
+        if self.compact_view:
+            self.paint_compact(painter)
+            return
 
         body_rect = self.get_body_rect()
         header_separator_y = 38.0

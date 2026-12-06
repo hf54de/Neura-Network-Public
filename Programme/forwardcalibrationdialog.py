@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QApplication,
@@ -846,6 +846,8 @@ class ForwardCalibrationDialog(QDialog):
 
         self.quality_reference = None
         self.rebuild_array_group()
+        if self.array_buttons:
+            self.toggle_array_view()
         self.update_input_previews()
         self.calculate()
         self.schedule_fit_window()
@@ -924,6 +926,7 @@ class ForwardCalibrationDialog(QDialog):
 
         german = self.language.current_language == "de"
         model = {
+            "projectName": self.project_file_path.stem if self.project_file_path else "",
             "nodes": nodes,
             "inputs": inputs,
             "outputs": outputs,
@@ -961,6 +964,8 @@ class ForwardCalibrationDialog(QDialog):
                     "title": text("forward.array.group"),
                     "showArray": text("forward.button.show_array"),
                     "showList": text("forward.button.show_list"),
+                    "showInitially": self.array_view_active,
+                    "clear": text("forward.button.clear_array"),
                     "onColor": self.color_settings.get("binary_array_on", "#242424"),
                     "offColor": self.color_settings.get("binary_array_off", "#ffffff"),
                 }
@@ -1410,6 +1415,7 @@ class ForwardCalibrationDialog(QDialog):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.array_buttons = {}
+        self.array_clear_button = None
         if not hasattr(self, "array_paint_controller"):
             self.array_paint_controller = BinaryArrayPaintController(self)
         if self.input_array is not None:
@@ -1441,6 +1447,18 @@ class ForwardCalibrationDialog(QDialog):
                     button, position // max(1, columns), position % max(1, columns)
                 )
                 self.array_buttons[column_index] = button
+            if self.array_buttons:
+                self.array_clear_button = QPushButton(
+                    self.language.text("forward.button.clear_array")
+                )
+                self.array_clear_button.setAutoDefault(False)
+                self.array_clear_button.clicked.connect(self.clear_array)
+                self.array_layout.addWidget(
+                    self.array_clear_button,
+                    (len(self.array_buttons) + max(1, columns) - 1) // max(1, columns),
+                    0, 1, max(1, columns),
+                    Qt.AlignmentFlag.AlignRight,
+                )
         self.array_paint_controller.set_buttons(self.array_buttons.values())
         self.array_view_button.setVisible(bool(self.array_buttons))
         if not self.array_buttons:
@@ -1449,6 +1467,21 @@ class ForwardCalibrationDialog(QDialog):
             self.input_scroll.setVisible(True)
             self.input_group.setVisible(True)
         self.update_array_buttons()
+
+    def clear_array(self):
+        """Setzt nur die Eingabematrix zurück und berechnet das Netz einmal neu."""
+
+        for data in self.input_widgets:
+            if data["mapping"]["column_index"] not in self.array_buttons:
+                continue
+            widget = data["input_widget"]
+            intermediate = data["experimental_widget"]
+            with QSignalBlocker(widget), QSignalBlocker(intermediate):
+                widget.setChecked(False)
+                widget.update_presentation(False)
+                intermediate.setValue(0.0)
+                self.sync_slider_from_value(data, 0.0)
+        self.inputs_changed()
 
     def style_array_button(self, button, checked):
         button.setText("")
@@ -1865,6 +1898,7 @@ class ForwardCalibrationDialog(QDialog):
             uncertainty_settings=self.uncertainty_settings,
             language_manager=self.language,
             parent=self,
+            project_file_path=self.project_file_path,
         )
         dialog.exec()
         self.apply_input_values(dialog.current_input_values())

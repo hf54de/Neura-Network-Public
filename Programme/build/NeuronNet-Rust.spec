@@ -11,7 +11,7 @@ version_information = project_root / 'build' / 'version_info.txt'
 build_flavor = os.environ.get("NEURONNET_BUILD_FLAVOR", "author")
 if build_flavor not in {"public", "author"}:
     raise ValueError(f"Unbekannte NeuronNet-Buildfassung: {build_flavor}")
-author_modules = ["authorhtmlexport", "forwardhtmlexport", "trainingclipexport", "characteristicclipexport"]
+author_modules = ["authorhtmlexport", "authorapplicationexport", "forwardhtmlexport", "trainingclipexport", "characteristicclipexport"]
 datas = [
     (str(project_root / 'hilfe.md'), '.'),
     (str(project_root / 'hilfe_de.md'), '.'),
@@ -22,14 +22,17 @@ datas = [
 ]
 
 tutorials_directory = project_root / 'tutorials'
+if build_flavor == "author":
+    datas.append((str(project_root / 'applicationexport_web'), 'applicationexport_web'))
 if tutorials_directory.is_dir():
     datas.append((str(tutorials_directory), 'tutorials'))
 
 
 a = Analysis(
-    ['..\\main.py'],
+    [str(project_root / 'main.py')],
     pathex=[],
-    binaries=[(str(project_root / 'rust' / 'training.dll'), 'rust')],
+    binaries=[(str(project_root / 'rust' / name), 'rust')
+              for name in ('training.dll', 'analysis.dll')],
     datas=datas,
     hiddenimports=[],
     hookspath=[],
@@ -52,7 +55,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=['training.dll'],
+    upx_exclude=['training.dll', 'analysis.dll'],
     runtime_tmpdir=None,
     console=False,
     # Die BAT-Datei erzeugt diese Datei vor dem regulären Build. Direkte

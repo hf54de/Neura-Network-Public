@@ -567,6 +567,8 @@ class Settings:
             "show_startup_splash": True,
             "show_project_menu_previews": True,
             "show_project_assistant": True,
+            "show_training_monitor": False,
+            "show_training_demonstration": False,
             "show_sps_export": True,
             "export_window_compact": True,
             "project_directory": "",
@@ -680,6 +682,9 @@ class Settings:
             normalized["show_project_assistant"] = show_project_assistant
 
         show_sps_export = ui_settings.get("show_sps_export")
+        for key in ("show_training_monitor", "show_training_demonstration"):
+            if isinstance(ui_settings.get(key), bool):
+                normalized[key] = ui_settings[key]
         if isinstance(show_sps_export, bool):
             normalized["show_sps_export"] = show_sps_export
 

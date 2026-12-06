@@ -7,7 +7,10 @@
 # -------------------------------------------------------------------------------------------------
 import csv
 import math
+from trainingrunnumbers import run_number, number_for_id, chronological_runs, renumber_runs
+from traininginitialization import same_initialization
 from copy import deepcopy
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QShortcut, QKeySequence
@@ -476,7 +479,7 @@ class TrainingHistoryChart(ChartColors, QWidget):
                 QPointF(legend_x + 18.0, 34.0)
             )
             painter.setPen(self.chart_color(55, 65, 75))
-            label = self.t("history.chart.run", run=run["run_id"])
+            label = self.t("history.chart.run", run=run_number(run))
             label_width = painter.fontMetrics().horizontalAdvance(label) + 28
             painter.drawText(
                 QRectF(legend_x + 22.0, 25.0, label_width, 18.0),
@@ -553,6 +556,7 @@ class TrainingHistoryDialog(QDialog):
         active_run_id=None,
         characteristic_provider=None,
         project_path=None,
+        run_numbering_enabled=False,
     ):
         super().__init__(parent)
         self.language = language_manager or LanguageManager()
@@ -565,9 +569,11 @@ class TrainingHistoryDialog(QDialog):
         self.active_run_id = active_run_id
         self.restore_run_id = None
         self.project_path = project_path
-        # Run identifiers remain permanent, including gaps after deletions.
+        self.run_numbering_enabled = run_numbering_enabled
+        # Internal identifiers remain permanent, independently of display numbers.
 
-        self.setWindowTitle(self.t("history.title"))
+        project_name = Path(project_path).stem if project_path else self.t("window.new_project")
+        self.setWindowTitle(f"{self.t('history.title')} – {project_name} – NeuronNet")
         self.resize(980, 720)
 
         main_layout = QVBoxLayout(self)
@@ -687,6 +693,9 @@ class TrainingHistoryDialog(QDialog):
         button_layout = QHBoxLayout()
         self.export_button = QPushButton(self.t("history.export"))
         self.delete_button = QPushButton(self.t("history.delete"))
+        self.renumber_button = QPushButton(self.t("history.renumber"))
+        self.renumber_button.setToolTip(self.t("history.renumber_tip"))
+        self.renumber_button.clicked.connect(self.renumber_training_runs)
         self.restore_button = QPushButton(self.t("history.restore"))
         self.restore_button.setToolTip(
             self.t("history.restore_tooltip")
@@ -708,6 +717,7 @@ class TrainingHistoryDialog(QDialog):
             self.clip_button.clicked.connect(self.export_html_clip)
             button_layout.addWidget(self.clip_button)
         button_layout.addWidget(self.delete_button)
+        button_layout.addWidget(self.renumber_button)
         button_layout.addWidget(self.restore_button)
         button_layout.addStretch(1)
         button_layout.addWidget(self.close_button)
@@ -725,7 +735,7 @@ class TrainingHistoryDialog(QDialog):
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
-        explanation = QLabel(self.t("history.information_text"))
+        explanation = QLabel(self.t("history.information_text") + "\n\n" + self.t("history.renumber_tip"))
         explanation.setWordWrap(True)
         explanation.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -756,12 +766,14 @@ class TrainingHistoryDialog(QDialog):
 
         parent_run_id = entry.get("parent_run_id")
         if parent_run_id is not None:
+            if not any(run.get("run_id") == parent_run_id for run in self.training_history):
+                return self.t("history.initialization.deleted_parent")
             return self.t(
-                "history.initialization.changed_parameters", run=parent_run_id
+                "history.initialization.changed_parameters", run=number_for_id(self.training_history, parent_run_id)
             )
         if repeated_from is not None:
             return self.t(
-                "history.initialization.repeated", run=repeated_from
+                "history.initialization.repeated", run=number_for_id(self.training_history, repeated_from)
             )
         if not entry.get("initialized", False):
             return self.t("history.initialization.continued")
@@ -796,19 +808,19 @@ class TrainingHistoryDialog(QDialog):
             state = entry.get("initial_network_state")
             source_run = None
             if isinstance(state, dict):
-                for saved_state, run_id in first_run_for_state:
-                    if state == saved_state:
-                        source_run = run_id
+                for original in first_run_for_state:
+                    if same_initialization(entry, original):
+                        source_run = original.get("run_id")
                         break
                 if source_run is None:
-                    first_run_for_state.append((state, entry.get("run_id")))
+                    first_run_for_state.append(entry)
             repeated_from[entry.get("run_id")] = source_run
 
-        for entry in reversed(self.training_history):
+        for entry in reversed(chronological_runs(self.training_history)):
             row = self.table.rowCount()
             self.table.insertRow(row)
             is_active = entry["run_id"] == self.active_run_id
-            run_text = str(entry["run_id"])
+            run_text = str(run_number(entry))
             if entry.get("invalidated_reason"):
                 run_text += f" – {self.t('history.invalid')}"
             if is_active:
@@ -844,6 +856,11 @@ class TrainingHistoryDialog(QDialog):
                     )
 
                 self.table.setItem(row, column, item)
+                if column == 10 and entry.get("demonstration_wait_seconds", 0) > 0:
+                    elapsed = float(entry["elapsed_seconds"])
+                    waiting = float(entry["demonstration_wait_seconds"])
+                    item.setToolTip(self.t("training.demonstration.times", training=f"{elapsed:.1f}",
+                                          wait=f"{waiting:.1f}", total=f"{elapsed + waiting:.1f}"))
 
         # Keep the list compact; additional window height belongs to the chart.
         visible_rows = min(6, max(1, self.table.rowCount()))
@@ -858,6 +875,7 @@ class TrainingHistoryDialog(QDialog):
         if self.clip_button is not None:
             self.clip_button.setEnabled(False)
         self.delete_button.setEnabled(has_entries)
+        self.renumber_button.setEnabled(has_entries)
         self.restore_button.setEnabled(False)
 
         self.table.blockSignals(signals_blocked)
@@ -865,6 +883,44 @@ class TrainingHistoryDialog(QDialog):
             self.table.selectRow(0)
         else:
             self.chart.set_runs([])
+
+    def confirm_renumber_training_runs(self, *, after_delete=False, confirmation_parent=None):
+        question = QMessageBox(confirmation_parent or self)
+        question.setIcon(QMessageBox.Icon.Question)
+        question.setWindowTitle(self.t("history.renumber"))
+        question.setText(self.t("history.renumber_after_delete_question" if after_delete
+                                else "history.renumber_question"))
+        question.setStandardButtons(
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        question.button(QMessageBox.StandardButton.Ok).setText(self.t("history.renumber_action"))
+        question.button(QMessageBox.StandardButton.Cancel).setText(
+            self.t("history.renumber_abort" if after_delete else "common.cancel"))
+        question.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        question.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        answer = question.exec()
+        question.deleteLater()
+        return answer == QMessageBox.StandardButton.Ok
+
+    def renumber_training_runs(self):
+        """Renumber the complete history by start time, retaining selected IDs."""
+        if not self.training_history or not self.confirm_renumber_training_runs():
+            return
+        self.apply_run_renumbering()
+
+    def apply_run_renumbering(self):
+        """Apply an already confirmed renumbering without another prompt."""
+        selected = self.selected_run_ids()
+        renumber_runs(self.training_history)
+        self.run_numbering_enabled = True
+        self.populate_table()
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) in selected:
+                for column in range(self.table.columnCount()):
+                    self.table.item(row, column).setSelected(True)
+        self.table.blockSignals(False)
+        self.update_chart_selection()
 
     def resize_to_table_width(self):
         """Passt die Startbreite exakt an die sichtbaren Tabellenspalten an."""
@@ -949,7 +1005,7 @@ class TrainingHistoryDialog(QDialog):
             if len(selected_runs) == 1:
                 run = selected_runs[0]
                 self.weight_trajectory_plot.set_trajectory(run.get("weight_trajectory"), self.t("trajectory.run",
-                    run=run["run_id"], solver=self.t("adam.solver." + run.get("solver", "sgd"))))
+                    run=run_number(run), solver=self.t("adam.solver." + run.get("solver", "sgd"))))
             elif len(selected_runs) == 2:
                 if self.compatible_weight_trajectories(selected_runs):
                     ordered = list(selected_runs)
@@ -959,7 +1015,7 @@ class TrainingHistoryDialog(QDialog):
                             ordered.reverse()
                         joined = ordered[1].get("parent_run_id") == ordered[0]["run_id"]
                     self.weight_trajectory_plot.set_comparison([
-                        (self.t("trajectory.run",run=r["run_id"],solver=self.t("adam.solver."+r.get("solver","sgd"))),
+                        (self.t("trajectory.run",run=run_number(r),solver=self.t("adam.solver."+r.get("solver","sgd"))),
                          r["weight_trajectory"]) for r in ordered], joined=joined)
                 else:
                     self.weight_trajectory_plot.set_trajectory(None,message=self.t("trajectory.incompatible"))
@@ -1027,7 +1083,7 @@ class TrainingHistoryDialog(QDialog):
         message_box = QMessageBox(confirmation_parent or self)
         message_box.setIcon(QMessageBox.Icon.Question)
         message_box.setWindowTitle(self.t("history.delete_title"))
-        message_box.setText(self.t("training.delete_run_question", run=run_id) if run_id is not None
+        message_box.setText(self.t("training.delete_run_question", run=number_for_id(self.training_history, run_id)) if run_id is not None
                             else self.t("history.delete_question", count=len(selected_ids)))
         message_box.setStandardButtons(
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
@@ -1058,6 +1114,9 @@ class TrainingHistoryDialog(QDialog):
                 self.active_run_id = None
                 self.restore_run_id = None
         self.populate_table()
+        if self.training_history and self.confirm_renumber_training_runs(
+                after_delete=True, confirmation_parent=confirmation_parent):
+            self.apply_run_renumbering()
         return True
 
     def request_restore_selected_run(self):
@@ -1140,7 +1199,7 @@ class TrainingHistoryDialog(QDialog):
                 for entry in self.training_history:
                     writer.writerow(
                         (
-                            entry["run_id"],
+                            run_number(entry),
                             entry["timestamp"],
                             entry["training_data"],
                             self.t("common.yes") if entry["initialized"] else self.t("common.no"),

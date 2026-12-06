@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from bundledconnections import BundledConnections
+from compactnetwork import CompactNetworkLayout
 from commentitem import CommentItem
 from connection import Connection
 from connectionpreview import ConnectionPreview
@@ -39,6 +40,8 @@ class EditorScene(QGraphicsScene):
     Die fachliche Verwaltung der Neuronen und
     Verbindungen übernimmt NeuralNetwork.
     """
+
+    BUNDLED_CONNECTION_THRESHOLD = 2000
 
     # Signal: Ein Objekt wurde ausgewählt.
     connection_display_requested = Signal(str)
@@ -104,6 +107,8 @@ class EditorScene(QGraphicsScene):
         self.neuron_names_visible = True
         self.comments_visible = True
         self.color_settings = {}
+        self.compact_layout = CompactNetworkLayout(self)
+        self.scene_geometry_changed.connect(self.compact_layout.schedule)
         self.observation_mode = False
 
         # Aktueller Zustand beim Erstellen einer Verbindung
@@ -189,6 +194,7 @@ class EditorScene(QGraphicsScene):
 
         self.network.add_neuron(neuron)
         self.addItem(neuron)
+        self.compact_layout.register(neuron)
 
         if mark_as_modified:
             self.scene_content_changed.emit()
@@ -303,7 +309,14 @@ class EditorScene(QGraphicsScene):
             raise
 
         self.addItem(connection)
-        self._apply_connection_visibility(connection)
+        if (
+            self.connections_visible
+            and not self.bundle_connections
+            and self.requires_bundled_connections()
+        ):
+            self.set_connection_display_mode(True, True)
+        else:
+            self._apply_connection_visibility(connection)
 
         if mark_as_modified:
             self.scene_content_changed.emit()
@@ -341,13 +354,34 @@ class EditorScene(QGraphicsScene):
 
         self.update()
 
+    @property
+    def bundle_connections(self):
+        """Rasteransicht bündeln, ohne die Wahl für die Detailansicht zu ersetzen."""
+        compact = getattr(self, "compact_layout", None)
+        return self.preferred_bundle_connections or bool(compact is not None and compact.enabled)
+
+    @bundle_connections.setter
+    def bundle_connections(self, enabled):
+        self.preferred_bundle_connections = bool(enabled)
+
     def drawBackground(self, painter, rect):
         super().drawBackground(painter, rect)
-        if self.bundle_connections and self.connections_visible:
+        if (
+            self.bundle_connections
+            and self.connections_visible
+            and self.focused_neuron_id is None
+        ):
             self.bundled_connections.paint(painter)
 
+    def requires_bundled_connections(self):
+        """Begrenzt die gleichzeitige Darstellung aller Einzelverbindungen."""
+
+        return len(self.network.connections) >= self.BUNDLED_CONNECTION_THRESHOLD
+
     def set_connection_display_mode(self, visible, bundled=False):
-        self.bundle_connections = bool(bundled) and bool(visible)
+        self.bundle_connections = bool(visible) and (
+            bool(bundled) or self.requires_bundled_connections()
+        )
         self.bundled_connections.invalidate()
         self.set_connections_visible(visible)
 
@@ -686,6 +720,7 @@ class EditorScene(QGraphicsScene):
         und aus der Zeichenfläche.
         """
 
+        self.compact_layout.clear()
         self.cancel_connection()
         self.cancel_selection_rectangle()
         self.focused_neuron_id = None
@@ -720,7 +755,6 @@ class EditorScene(QGraphicsScene):
                 self.selectedItems()
             )
         else:
-            self.clearSelection()
             self.selection_initial_items = set()
 
         # Die Kandidaten werden nur einmal zu Beginn ermittelt. Verbindungen
@@ -734,13 +768,13 @@ class EditorScene(QGraphicsScene):
         ]
 
         self.selection_rectangle = QGraphicsRectItem()
-        self.selection_rectangle.setPen(
-            QPen(
-                Qt.GlobalColor.blue,
-                1,
-                Qt.PenStyle.DashLine
-            )
+        selection_pen = QPen(
+            Qt.GlobalColor.blue,
+            1,
+            Qt.PenStyle.DashLine
         )
+        selection_pen.setCosmetic(True)
+        self.selection_rectangle.setPen(selection_pen)
         self.selection_rectangle.setBrush(
             QBrush(
                 Qt.BrushStyle.NoBrush
@@ -758,8 +792,7 @@ class EditorScene(QGraphicsScene):
 
     def update_selection_rectangle(self, scene_position):
         """
-        Aktualisiert Größe und Inhalt
-        der aktuellen Rechteckauswahl.
+        Aktualisiert nur den Rahmen; die Auswahl erfolgt beim Loslassen.
         """
 
         if (
@@ -777,6 +810,11 @@ class EditorScene(QGraphicsScene):
             selection_rect
         )
 
+    def apply_selection_rectangle(self):
+        """Übernimmt die Rahmenauswahl einmalig und gebündelt."""
+        if self.selection_rectangle is None:
+            return
+        selection_rect = self.selection_rectangle.rect()
         matching_items = set()
         for item in self.selection_candidate_items:
             if item.scene() is not self:
@@ -791,12 +829,20 @@ class EditorScene(QGraphicsScene):
             | matching_items
         )
 
-        for item in self.selection_candidate_items:
-            if item.scene() is not self:
-                continue
-            should_be_selected = item in selected_items
-            if item.isSelected() != should_be_selected:
-                item.setSelected(should_be_selected)
+        previous = self.blockSignals(True)
+        changed = False
+        try:
+            for item in set(self.selection_candidate_items) | set(self.selectedItems()):
+                if item.scene() is not self:
+                    continue
+                should_be_selected = item in selected_items
+                if item.isSelected() != should_be_selected:
+                    item.setSelected(should_be_selected)
+                    changed = True
+        finally:
+            self.blockSignals(previous)
+        if changed and not previous:
+            self.selectionChanged.emit()
 
     def cancel_selection_rectangle(self):
         """
@@ -954,7 +1000,10 @@ class EditorScene(QGraphicsScene):
 
         # Klick auf freie Fläche:
         # Rechteckauswahl beginnen.
-        if clicked_item is None:
+        if clicked_item is None or (
+            isinstance(clicked_item, QGraphicsRectItem)
+            and clicked_item in self.compact_layout.decorations
+        ):
             keep_current_selection = bool(
                 event.modifiers()
                 & Qt.KeyboardModifier.ControlModifier
@@ -1080,6 +1129,7 @@ class EditorScene(QGraphicsScene):
                 event.scenePos()
             )
 
+            self.apply_selection_rectangle()
             self.cancel_selection_rectangle()
 
             event.accept()
@@ -1142,11 +1192,18 @@ class EditorScene(QGraphicsScene):
         submenu.connection_display_group = group
         group.setExclusive(True)
         current = "hidden" if not self.connections_visible else ("bundled" if self.bundle_connections else "all")
+        submenu.setToolTipsVisible(True)
         actions = {}
         for mode in ("all", "hidden", "bundled"):
             action = submenu.addAction(self.t("settings.connections."+mode))
             action.setCheckable(True)
             action.setChecked(mode == current)
+            if mode == "all" and (self.compact_layout.enabled or self.requires_bundled_connections()):
+                action.setEnabled(False)
+                action.setToolTip(
+                    self.t("settings.connections.compact_network") if self.compact_layout.enabled
+                    else self.t("settings.connections.large_network", limit=self.BUNDLED_CONNECTION_THRESHOLD)
+                )
             group.addAction(action)
             actions[action] = mode
         return actions
@@ -1295,9 +1352,16 @@ class EditorScene(QGraphicsScene):
     def apply_connection_focus(self):
         """Wendet den aktuellen, rein visuellen Verbindungsfilter erneut an."""
 
+        if (
+            self.connections_visible
+            and not self.bundle_connections
+            and self.requires_bundled_connections()
+        ):
+            self.bundle_connections = True
+            self.bundled_connections.invalidate()
         for connection in self.network.get_connections():
             self._apply_connection_visibility(connection)
-        if self.connections_visible and self.weight_labels_visible and not self.bundle_connections:
+        if self.connections_visible and self.weight_labels_visible:
             Connection.request_scene_weight_label_layout(self)
         self.update()
 
@@ -1307,7 +1371,7 @@ class EditorScene(QGraphicsScene):
         focused_id = self.focused_neuron_id
         visible = (
             self.connections_visible
-            and not self.bundle_connections
+            and (not self.bundle_connections or focused_id is not None)
             and (
                 focused_id is None
                 or connection.source_neuron.id == focused_id

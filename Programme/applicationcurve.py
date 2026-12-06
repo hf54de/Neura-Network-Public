@@ -1,4 +1,5 @@
 """State-free characteristic slices and their application-view presentation."""
+from boundedtooltips import show_tooltip
 import math
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -299,9 +300,9 @@ class CurvePlot(QWidget):
                     and self._box.contains(position)
                     and (position - QPointF(event.pos())).manhattanLength() <= 14):
                 text = self.context
-                QToolTip.showText(event.globalPos(), text, self)
+                show_tooltip(event.globalPos(), text, self)
             elif 26 <= event.pos().y() <= 48 and self.context:
-                QToolTip.showText(event.globalPos(), self.context, self)
+                show_tooltip(event.globalPos(), self.context, self)
             else:
                 QToolTip.hideText()
             event.accept()
